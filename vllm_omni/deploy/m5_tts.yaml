@@ -6,9 +6,11 @@
 #       --src ASLP-lab/M5-TTS-50M-VoiceClone --dst ./M5-TTS-50M-VoiceClone
 #
 # Notable choices:
-#   * enforce_eager=true -- the model drives the upstream generator loop
-#     (per-frame KV cache + eager depth decoder); CUDA graph capture of that
-#     loop is not wired up, and at 50M params the LM is not the bottleneck.
+#   * enforce_eager=true -- this is the *vLLM stage* setting: the model drives
+#     its own generator loop instead of vLLM's paged decode path. That loop's
+#     hot part (the 15-step depth decoder) is CUDA-graph captured inside the
+#     model, which is where the 2.9x speedup comes from
+#     (see m5_tts_depth_graph.py). Set use_cuda_graph=false to fall back.
 #   * gpu_memory_utilization=0.20 -- the real footprint is ~3 GiB (150M LM in
 #     bf16 + 170M codec in fp32 + the codec's activation workspace), so 0.2 of
 #     an 80 GiB card is generous headroom. Keep it low: this is a tiny model and

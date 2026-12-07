@@ -133,8 +133,15 @@ class M5TTSNetwork(nn.Module):
         temperature: float,
         generator: torch.Generator | None,
         forbid_eos: bool,
+        depth_runner=None,
     ) -> torch.Tensor | None:
-        """Predict one frame's codec ids, or ``None`` when the model emits EOS."""
+        """Predict one frame's codec ids, or ``None`` when the model emits EOS.
+
+        ``depth_runner`` replays a captured CUDA graph for codebooks 1..N-1.
+        Codebook 0 stays eager: its EOS-suppression flag changes per frame (only
+        the opening frames forbid id 0), and a Python boolean branch cannot live
+        inside a captured graph.
+        """
         c0 = sample_top_k(
             self.codebook0_head(last_h),
             top_k=top_k,
@@ -144,7 +151,10 @@ class M5TTSNetwork(nn.Module):
         )
         if int(c0) == 0:
             return None
-        frame = self.decode_frame_depth(last_h, c0, top_k=top_k, temperature=temperature, generator=generator)
+        if depth_runner is not None:
+            frame = depth_runner.run(last_h, c0, top_k=top_k, temperature=temperature, generator=generator)
+        else:
+            frame = self.decode_frame_depth(last_h, c0, top_k=top_k, temperature=temperature, generator=generator)
         # Upstream stores ``codec_id + 1``; the codec only understands 0..2047.
         return (frame - 1).clamp_(min=0, max=2047)
 

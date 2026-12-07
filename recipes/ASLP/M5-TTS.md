@@ -60,10 +60,10 @@ Key fields and why:
 
 | Field | Value | Reason |
 |---|---|---|
-| `enforce_eager` | `true` | The model drives the upstream generator loop (per-frame KV cache plus an eager depth decoder); CUDA graph capture of that loop is not wired up, and at 50M the LM is not the bottleneck. |
+| `enforce_eager` | `true` | Stage-level setting: the model drives its own generator loop rather than vLLM's paged decode path. The loop's hot part (the 15-step depth decoder) is CUDA-graph captured inside the model — see [CUDA graph acceleration](#cuda-graph-acceleration). |
 | `gpu_memory_utilization` | `0.35` | 150M LM (bf16) + 170M codec (fp32) + activation workspace fit comfortably under 4 GiB. |
 | `trust_remote_code` | `false` | `m5_tts` resolves through vllm-omni's registered `AutoConfig`; remote code would bypass it. |
-| `max_num_seqs` | `4` | Per-request KV cache / RNG / codec state is keyed by request id, so concurrency is safe and lets requests pipeline. |
+| `max_num_seqs` | `4` | Per-request KV cache / RNG / codec state is keyed by request id, so concurrency is safe and lets requests pipeline. Each request owns its own graph buffers, so this does not serialise on the captured loop. |
 | `skip_mm_profiling` | `true` | No multimodal preprocessor to profile. |
 
 The codec (`ASLP-lab/M5-TTS-Audio-Tokenizer`) is downloaded on first load.
@@ -171,10 +171,44 @@ the tests above assert on exact numbers rather than shapes:
    the adapter must also set `prompt["additional_information"]`, otherwise the
    stage sees empty text and returns silence (silent failure, HTTP 200).
 
+## CUDA graph acceleration
+
+The depth decoder runs 15 x 5 layer-steps per 80 ms frame at sequence length 1,
+where Python dispatch dominates. `M5DepthGraphRunner` captures the loop into one
+graph per codebook position and replays them per frame
+(`m5_tts_depth_graph.py`). Measured on one A800-80GB with the released
+CustomVoice checkpoint and the real codec:
+
+| | eager | CUDA graph |
+|---|---:|---:|
+| LM per frame | 110.3 ms | **37.7 ms** (2.9x) |
+| Codec per frame | 1.0 ms | 1.0 ms |
+| RTF (LM + codec) | 1.39 (slower than real time) | **0.48** (about 2x real time) |
+
+Design points worth knowing before touching it:
+
+- Graph 0 consumes the upstream *two-position* prefix `[h_t, embed(c0)]`. An
+  earlier revision split it into two single-position calls; that is
+  mathematically equivalent but a different floating-point order, which flipped
+  near-tie samples. Keeping the two-position form makes the KV cache
+  bit-identical to the eager path (see
+  `tests/model_executor/models/m5_tts/test_m5_tts_depth_graph.py`).
+- Sampling inside a graph is Gumbel-max over a noise buffer refreshed once per
+  frame; `torch.multinomial` reads RNG state and cannot be captured.
+- Top-k is baked into a graph, so graphs are captured lazily per distinct
+  `top_k` (~0.8 s for the full set). Temperature is a tensor and can vary
+  freely.
+- Capture failure is not fatal: the model logs a warning and keeps the eager
+  path. Disable it explicitly with `use_cuda_graph: false` in the HF config
+  (via `hf_overrides`) or `M5_TTS_DISABLE_CUDA_GRAPH=1`.
+
 ## Known limitations
 
-- `enforce_eager` only; the per-frame generator loop is not CUDA-graph captured.
-- The LM runs in the AR worker as an eager generator (no paged attention), which
-  is deliberate: 16 eager 512-wide transformer steps per frame are cheaper than
-  the codec decode that follows them.
+- The whole 16-codebook frame is captured, but the **backbone** step (8 layers,
+  one call) still runs eagerly inside the stage. Capturing it too would need a
+  per-request KV cache with a fixed length, which is not compatible with the
+  variable prompt lengths M5 conditions on.
+- Codebooks are returned to the AR loop through a graph-owned buffer, so the
+  generation loop is effectively single-stream; batching is per request, not
+  across requests.
 - ONNX export is upstream-only; vllm-omni serves the PyTorch path.

@@ -112,6 +112,7 @@ class M5TTSConfig(PretrainedConfig):
         tokenizer_subdir: str = "tokenizer",
         max_sequence_length: int = 2048,
         stop_token_id: int = 0,
+        use_cuda_graph: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -131,6 +132,10 @@ class M5TTSConfig(PretrainedConfig):
         self.tokenizer_subdir = tokenizer_subdir
         self.max_sequence_length = int(max_sequence_length)
         self.stop_token_id = int(stop_token_id)
+        #: Replay the depth-decoder frame loop from captured CUDA graphs.
+        #: Set false (or export M5_TTS_DISABLE_CUDA_GRAPH=1) to force the eager
+        #: path, e.g. on backends without CUDA graph support.
+        self.use_cuda_graph = bool(use_cuda_graph)
         # vLLM's runner reads these straight off the HF config for buffer
         # sizing and the dummy-forward path.
         self.hidden_size = self.backbone_spec.hidden_size

@@ -100,6 +100,9 @@ def m5_model() -> M5TTSForGeneration:
     model._sample_rate = 24000
     model._stream_gens = {}
     model._ar_last_chunk_flags = []
+    # The depth-decoder CUDA graph is optional; this fixture builds the
+    # object directly, so opt out of it (it needs CUDA + real weights).
+    model._depth_runner = None
     return model
 
 

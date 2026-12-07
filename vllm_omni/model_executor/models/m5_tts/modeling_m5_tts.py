@@ -27,6 +27,7 @@ existing ``qwen3_tts`` implementation instead of a second vendored codec.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -292,6 +293,28 @@ class M5TTSForGeneration(nn.Module):
         self.codec = load_codec(codec_path, device)
         self._sample_rate = int(self.config.sample_rate)
 
+        # Replaying the depth loop from captured graphs removes most of the
+        # per-frame Python dispatch. Capture is best-effort: any failure falls
+        # back to the eager path rather than failing the deployment.
+        self._depth_runner = None
+        if (
+            device.type == "cuda"
+            and getattr(self.config, "use_cuda_graph", True)
+            and not os.environ.get("M5_TTS_DISABLE_CUDA_GRAPH")
+        ):
+            try:
+                from .m5_tts_depth_graph import M5DepthGraphRunner
+
+                runner = M5DepthGraphRunner(self.network, num_steps=self.config.audio_num_codebooks)
+                runner.ensure_captured(_DEFAULT_TOP_K)
+                self._depth_runner = runner
+                logger.info("M5-TTS: depth-decoder CUDA graphs captured (top_k=%d)", _DEFAULT_TOP_K)
+            except Exception:
+                logger.warning(
+                    "M5-TTS: CUDA graph capture failed; falling back to the eager depth decoder",
+                    exc_info=True,
+                )
+
         self._stream_gens: dict[str, Any] = {}
         self._ar_last_chunk_flags: list[bool] = []
 
@@ -530,6 +553,7 @@ class M5TTSForGeneration(nn.Module):
                     temperature=temperature,
                     generator=rng,
                     forbid_eos=step < _MIN_FRAMES_BEFORE_EOS,
+                    depth_runner=self._depth_runner,
                 )
                 if frame is None:
                     break

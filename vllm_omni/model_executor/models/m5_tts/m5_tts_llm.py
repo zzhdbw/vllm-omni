@@ -142,6 +142,18 @@ class M5KVCache:
         for layer in self.layers:
             layer.reset()
 
+    def set_length(self, length: int) -> None:
+        """Force the write cursor without touching the buffers.
+
+        Only meaningful for CUDA-graph capture: ``append`` computes its slice
+        bounds from ``length`` in Python, so the value is *baked into* the
+        captured ops. Setting it before each capture lets one shared buffer
+        back a whole set of per-position graphs while keeping the K/V contents
+        that earlier replays wrote.
+        """
+        for layer in self.layers:
+            layer.length = int(length)
+
 
 class M5Attention(nn.Module):
     def __init__(self, spec: M5StackSpec) -> None:
