@@ -1,0 +1,45 @@
+# M5-TTS deploy: single-stage AR TTS (50M LM + 170M Qwen3-TTS 12 Hz codec).
+# Model: ASLP-lab/M5-TTS-50M-VoiceClone (model_type = "m5_tts").
+#
+# Convert the HF bundle first so the LM carries a `model_type`:
+#   python tools/convert_m5_tts_checkpoint.py \
+#       --src ASLP-lab/M5-TTS-50M-VoiceClone --dst ./M5-TTS-50M-VoiceClone
+#
+# Notable choices:
+#   * enforce_eager=true -- the model drives the upstream generator loop
+#     (per-frame KV cache + eager depth decoder); CUDA graph capture of that
+#     loop is not wired up, and at 50M params the LM is not the bottleneck.
+#   * gpu_memory_utilization=0.20 -- the real footprint is ~3 GiB (150M LM in
+#     bf16 + 170M codec in fp32 + the codec's activation workspace), so 0.2 of
+#     an 80 GiB card is generous headroom. Keep it low: this is a tiny model and
+#     a high fraction makes startup fail on a shared GPU that is already busy
+#     ("Free memory ... is less than desired GPU memory utilization").
+#   * trust_remote_code=false -- the converted config resolves m5_tts through
+#     vllm-omni's AutoConfig registration; enabling remote code would bypass it.
+#   * Per-request state (KV cache, RNG, frame buffer, codec tail) is keyed by
+#     request id, so max_num_seqs > 1 is safe here; 4 lets concurrent requests
+#     pipeline instead of serialising behind one generator.
+async_chunk: false
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.2
+    enforce_eager: true
+    trust_remote_code: false
+    enable_prefix_caching: false
+    async_scheduling: false
+    # M5 conditions on up to 2048 frames (config.max_sequence_length).
+    max_model_len: 2048
+    max_num_batched_tokens: 2048
+    devices: "0"
+    # No multimodal preprocessor: skip the dummy-MM profiling pass.
+    skip_mm_profiling: true
+    default_sampling_params:
+      # Upstream inference.py defaults (temperature=0.9, topk=10).
+      temperature: 0.9
+      top_k: 10
+      top_p: 1.0
+      max_tokens: 2048
+      seed: 42
+      repetition_penalty: 1.0

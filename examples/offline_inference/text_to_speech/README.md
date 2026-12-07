@@ -23,6 +23,7 @@ list of supported architectures across all modalities, see
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | dual-AR | ✓ | ✓ | — | 44.1 kHz |
 | Gepard-1.0 | `nineninesix/gepard-1.0` | single (native AR + NanoCodec) | — (zero-shot; cloning later) | ✓ (online) | zero-shot | 22.05 kHz |
 | GLM-TTS | `zai-org/GLM-TTS` | 2 (AR + DiT) | ✓ (required) | ✓ | — | 24 kHz |
+| M5-TTS | `ASLP-lab/M5-TTS-50M-{CustomVoice,VoiceClone}` | single (AR + Qwen3-TTS 12 Hz codec) | ✓ (required) | ✓ | custom voice (preset speaker id), accent / dialect / caption conditioning | 24 kHz |
 | Ming-omni-tts | `inclusionAI/Ming-omni-tts-0.5B` | 2 (AR + audio VAE) | ✓ | ✓ | style / IP / dialect / TTA / podcast | 44.1 kHz |
 | Ming-flash-omni-TTS | `Jonathan1909/Ming-flash-omni-2.0` | single (talker only) | — (caption-controlled) | — | style / IP / basic captions | 44.1 kHz |
 | MOSS-TTS-Nano | `OpenMOSS-Team/MOSS-TTS-Nano` | single (AR + codec) | ✓ (required) | ✓ | voice_clone, continuation | 48 kHz |
@@ -985,3 +986,51 @@ finally:
 - Reference audio: at most one clip, any channel layout and sample rate (mixed to mono, resampled to 24 kHz), up to 60 s. A reference prompt without audio is rejected.
 - Without a reference there is no default voice, as in Transformers: the voice is sampled per request from the diffusion noise, so it changes between requests. Pass a reference for a stable voice.
 - Limits: offline `Omni` only, eager, single speaker, no streaming and no `/v1/audio/speech`. See [`recipes/Microsoft/VibeVoice-1.5B-H100.md`](../../../recipes/Microsoft/VibeVoice-1.5B-H100.md).
+
+## M5-TTS
+
+ASLP-lab's M5-TTS: a 50M-parameter LM (30M temporal backbone + 20M local
+multi-token-prediction decoder) driving the Qwen3-TTS 12 Hz speech codec. The
+released `model.safetensors` is ~150M because the 129,992-row Llama-3 text
+embedding table is counted; the codec is a separate 170M checkpoint.
+
+The LM and codec both run inside one generation stage, so audio streams out as
+frames are produced.
+
+**Convert the checkpoint first.** Upstream `config.json` has only five
+architecture fields and no `model_type`, which `AutoConfig` cannot resolve:
+
+```bash
+python tools/convert_m5_tts_checkpoint.py \\
+    --src ASLP-lab/M5-TTS-50M-CustomVoice --dst ./M5-TTS-50M-CustomVoice
+python tools/convert_m5_tts_checkpoint.py \\
+    --src ASLP-lab/M5-TTS-50M-VoiceClone --dst ./M5-TTS-50M-VoiceClone
+```
+
+The codec (`ASLP-lab/M5-TTS-Audio-Tokenizer`) downloads automatically on first
+load; pass `--codec` to the converter to pin a local copy.
+
+```bash
+# Custom voice: a speaker baked into the CustomVoice checkpoint.
+python examples/offline_inference/text_to_speech/m5_tts/end2end.py \\
+    --model ./M5-TTS-50M-CustomVoice \\
+    --text "你好，这是 M5-TTS 的语音合成示例。" \\
+    --lang Chinese --speaker-id 1
+
+# Zero-shot voice cloning: reference clip plus its transcript.
+python examples/offline_inference/text_to_speech/m5_tts/end2end.py \\
+    --model ./M5-TTS-50M-VoiceClone \\
+    --text "你好，这是克隆出来的声音。" \\
+    --lang Chinese \\
+    --ref-audio /path/to/ref.wav \\
+    --ref-text "参考音频的转录文本。"
+```
+
+- Deploy config: `vllm_omni/deploy/m5_tts.yaml` (auto-loaded; override with `--deploy-config`).
+- `--lang` / `--accent` / `--caption` fill M5's conditioning markers
+  (`<|lang_begin|>`, `<|accent_begin|>`, `<|caption_begin|>`). Omitting them is
+  not the same as a neutral value: it leaves the span empty.
+- Voice cloning requires `--ref-text`; M5 has no embedding-only clone path.
+- `--max-new-frames` is in 80 ms frames (500 ~ 40 s), matching upstream's
+  `max_audio_length_ms` default.
+- Sampling defaults follow upstream `inference.py`: temperature 0.9, top-k 10.

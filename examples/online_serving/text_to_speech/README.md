@@ -24,6 +24,7 @@ For the full list of supported architectures across all modalities, see
 | GLM-TTS | `zai-org/GLM-TTS` | ✓ (`ref_audio`+`ref_text`, required) | ✓ (PCM stream) | — | ✓ |
 | IndexTTS-2 | `IndexTeam/IndexTTS-2` | ✓ (`ref_audio` or uploaded `voice`) | `stream=true` response, non-chunk | uploaded audio voice only; no presets | — |
 | IndexTTS-2.5 | native `checkpoints/` bundle | ✓ (`ref_audio` or uploaded `voice`) | `stream=true` response, non-chunk | uploaded audio voice only; no presets | — |
+| M5-TTS | `ASLP-lab/M5-TTS-50M-{CustomVoice,VoiceClone}` | ✓ (`ref_audio`+`ref_text`, required) | ✓ (PCM stream) | preset speaker id (custom voice); `language` + `extra_body.accent` / `extra_body.caption` | — |
 | Ming-omni-tts | `inclusionAI/Ming-omni-tts-0.5B` | ✓ (`ref_audio` / `speaker_embedding`) | ✓ (PCM stream) | IP labels + structured `instructions` | — |
 | Ming-flash-omni-TTS | `Jonathan1909/Ming-flash-omni-2.0` | — (caption-controlled) | — | caption fields (`instructions`) | — |
 | MOSS-TTS-Nano | `OpenMOSS-Team/MOSS-TTS-Nano` | ✓ (`ref_audio` required) | ✓ (PCM stream) | — | ✓ |
@@ -1291,3 +1292,45 @@ curl -N -X POST http://localhost:8091/v1/audio/speech \
 - `guidance_scale`/`cfg_scale` must be `1.0`; `negative_prompt` is rejected (CFG companion support is a follow-up).
 - `instructions` without `ref_audio` is voice design; with `ref_audio`+`ref_text` it is voice direction.
 - See [`recipes/BreezeBlue/Breeze-TTS-2.md`](../../../recipes/BreezeBlue/Breeze-TTS-2.md) for the full recipe and the offline example under [`examples/offline_inference/text_to_speech/breeze_tts_2/`](../../offline_inference/text_to_speech/breeze_tts_2/).
+
+## M5-TTS
+
+ASLP-lab M5-TTS: a 50M-parameter LM (30M temporal backbone + 20M local MTP
+depth decoder) driving the Qwen3-TTS 12 Hz codec. Single-stage pipeline; audio
+streams out as frames are produced.
+
+Convert the bundle first — upstream `config.json` has no `model_type`:
+
+```bash
+python tools/convert_m5_tts_checkpoint.py \
+    --src ASLP-lab/M5-TTS-50M-CustomVoice --dst ./M5-TTS-50M-CustomVoice
+```
+
+```bash
+# Custom voice (preset speaker baked into the checkpoint).
+M5_TTS_MODEL=./M5-TTS-50M-CustomVoice ./m5_tts/run_server.sh
+
+python m5_tts/speech_client.py \
+    --text "你好，这是 M5-TTS 的在线合成示例。" --voice 1 --language Chinese --out custom.wav
+
+# Zero-shot voice cloning: ref_audio + ref_text are both required.
+python m5_tts/speech_client.py \
+    --text "你好，这是克隆出来的声音。" --language Chinese \
+    --ref-audio ref.wav --ref-text "参考音频的转录文本。" --out clone.wav
+```
+
+Notes:
+
+- `ref_text` is mandatory with `ref_audio`; M5 has no embedding-only clone path.
+  Supplying one without the other returns 4xx instead of silently degrading.
+- `language` fills `<|lang_begin|>…<|lang_end|>`. `accent` and `caption` have no
+  OpenAI-schema field; pass them via `extra_body`.
+- The `model` field must be the served id (`GET /v1/models`), which for a plain
+  `vllm serve <path> --omni` is the checkpoint path itself -- not `m5_tts`.
+  Add `--served-model-name m5_tts` if you want the short name.
+- Start with `vllm serve <bundle> --omni`: the `--omni` flag selects the
+  vLLM-Omni engine, which auto-loads `vllm_omni/deploy/m5_tts.yaml`. Plain
+  `vllm serve` falls back to vLLM defaults (`gpu_memory_utilization` 0.92) and
+  fails on a shared GPU. No `--trust-remote-code` / `--enforce-eager` needed.
+- Per-request KV cache/RNG/codec state is keyed by request id, so
+  `max_num_seqs: 4` in the deploy config is safe.

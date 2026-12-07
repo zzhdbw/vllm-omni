@@ -1,0 +1,180 @@
+# M5-TTS
+
+## Summary
+
+- Model: `ASLP-lab/M5-TTS-50M-CustomVoice`, `ASLP-lab/M5-TTS-50M-VoiceClone`
+  (plus `ASLP-lab/M5-TTS-50M-ONNX` for the upstream ONNX path)
+- Task: multilingual + Chinese multi-dialect TTS, zero-shot voice cloning,
+  preset multilingual voices
+- Architecture: single-stage AR — 50M LLaMA-shaped LM (30M temporal backbone +
+  20M local multi-token-prediction decoder) driving a 170M Qwen3-TTS 12 Hz
+  speech codec
+- Output: 24 kHz mono audio
+- Serving API: OpenAI-compatible `/v1/audio/speech`
+
+## What "50M" counts
+
+M5-TTS is frequently quoted as a 50M-parameter model. That number covers **only
+the two Transformer stacks**:
+
+| Component | Parameters |
+|---|---:|
+| Temporal backbone (8 layers, hidden 512, 8 heads / 2 KV heads) | 30.42 M |
+| Local MTP depth decoder (5 layers, same width) | 19.01 M |
+| **Advertised "50M LM"** | **49.43 M** |
+| Text embedding table (129,992 × 512, Llama-3 BPE + 8 control markers) | 66.56 M |
+| Audio embeddings (2051 × 16 × 512) | 16.80 M |
+| Audio/depth output heads | 16.80 M |
+| **Released `model.safetensors`** | **149.85 M** |
+| Speech codec (`ASLP-lab/M5-TTS-Audio-Tokenizer`) | 170.56 M |
+| **Full system** | **320.41 M** |
+
+Budget for the 150M checkpoint plus the 170M codec, not 50M. In BF16 that is
+~286 MB of LM weights and ~325 MB of codec weights.
+
+## Checkpoint conversion (required)
+
+Upstream `config.json` carries only five architecture fields and no
+`model_type`, which `AutoConfig` cannot resolve. Convert once per checkpoint:
+
+```bash
+python tools/convert_m5_tts_checkpoint.py \
+    --src ASLP-lab/M5-TTS-50M-CustomVoice --dst ./M5-TTS-50M-CustomVoice
+python tools/convert_m5_tts_checkpoint.py \
+    --src ASLP-lab/M5-TTS-50M-VoiceClone --dst ./M5-TTS-50M-VoiceClone
+```
+
+The converter adds `model_type: "m5_tts"`, pins the geometry and vocabulary,
+and flattens `tokenizer/` into the bundle root so the AR stage (which owns
+tokenization) finds it.
+
+## Deployment
+
+A bundled deploy config ships at `vllm_omni/deploy/m5_tts.yaml` and auto-loads:
+
+```bash
+vllm serve ./M5-TTS-50M-CustomVoice --omni --host 0.0.0.0 --port 8091
+```
+
+Key fields and why:
+
+| Field | Value | Reason |
+|---|---|---|
+| `enforce_eager` | `true` | The model drives the upstream generator loop (per-frame KV cache plus an eager depth decoder); CUDA graph capture of that loop is not wired up, and at 50M the LM is not the bottleneck. |
+| `gpu_memory_utilization` | `0.35` | 150M LM (bf16) + 170M codec (fp32) + activation workspace fit comfortably under 4 GiB. |
+| `trust_remote_code` | `false` | `m5_tts` resolves through vllm-omni's registered `AutoConfig`; remote code would bypass it. |
+| `max_num_seqs` | `4` | Per-request KV cache / RNG / codec state is keyed by request id, so concurrency is safe and lets requests pipeline. |
+| `skip_mm_profiling` | `true` | No multimodal preprocessor to profile. |
+
+The codec (`ASLP-lab/M5-TTS-Audio-Tokenizer`) is downloaded on first load.
+It declares `model_type = "qwen3_tts_tokenizer_12hz"`, so vllm-omni reuses the
+existing Qwen3-TTS 12 Hz codec implementation rather than a second copy.
+
+## Usage
+
+Custom voice (speaker baked into the CustomVoice checkpoint):
+
+```bash
+curl -X POST http://localhost:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m5_tts","input":"你好，这是 M5-TTS。","voice":"1","language":"Chinese","response_format":"wav"}' \
+  -o out.wav
+```
+
+Voice cloning (`ref_audio` **and** `ref_text` are both required — M5 has no
+embedding-only clone path):
+
+```bash
+python examples/online_serving/text_to_speech/m5_tts/speech_client.py \
+  --text "你好，这是克隆出来的声音。" --language Chinese \
+  --ref-audio ref.wav --ref-text "参考音频的转录文本。" --out clone.wav
+```
+
+Offline:
+
+```bash
+python examples/offline_inference/text_to_speech/m5_tts/end2end.py \
+  --model ./M5-TTS-50M-CustomVoice \
+  --text "你好，这是 M5-TTS 的语音合成示例。" --lang Chinese --speaker-id 1
+```
+
+## Conditioning
+
+M5 does not read a bare sentence. Every prompt is wrapped in four marker pairs,
+and the eight markers occupy the final eight vocabulary ids:
+
+```
+<|caption_begin|>..<|caption_end|><|accent_begin|>..<|accent_end|>
+<|speaker_start|>..<|speaker_end|><|lang_begin|>..<|lang_end|>{text}
+```
+
+- `language` maps to `lang`; `accent` (e.g. `chuan`, `yue`) and `caption` have
+  no OpenAI-schema field and go through `extra_body`.
+- An omitted condition is **not** a neutral value: it leaves the span empty.
+  Upstream treats `None` as unspecified and `"0"`/empty as `None` speaker.
+- Getting the format wrong does not crash — it produces the wrong accent or a
+  garbled voice.
+
+## Sampling
+
+Upstream defaults (`inference.py`): temperature `0.9`, top-k `10`. Codebook 0
+suppresses id 0 (end-of-speech) for the first 6 frames so a hesitant opening
+cannot truncate the utterance. Frames are 80 ms (12.5 Hz); `max_new_frames:
+500` is ~40 s, matching upstream's `max_audio_length_ms=40000`.
+
+## Verification status
+
+All of the following was run end-to-end in the official
+`vllm/vllm-openai:v0.34.0` image (torch 2.14.0+cu130, vllm 0.34.0,
+transformers 5.22.2) on one A800-80GB:
+
+| Check | Result |
+|---|---|
+| `tests/model_executor/models/m5_tts/` (L1 + parity + streaming) | **31 passed** |
+| `tests/e2e/offline_inference/test_m5_tts.py` (CustomVoice) | 2 passed, 1 skipped |
+| `tests/e2e/offline_inference/test_m5_tts.py` (VoiceClone) | 1 passed, 2 skipped |
+| LLaMA stacks vs `transformers.LlamaModel` (released weights) | **bit-exact, max abs err 0.0** |
+| Frame embedding vs upstream `CSM._embed_tokens` | bit-exact |
+| Codec encode→decode roundtrip | 193,920 samples @ 24 kHz, envelope correlation 0.897 |
+| `/v1/audio/speech` non-streaming WAV | 200, 2.54 s @ 24 kHz, finite |
+| `/v1/audio/speech` `stream=true` PCM | 200, 1.69 s, finite |
+| Voice cloning via API (`ref_audio` + `ref_text`) | 200, 3.98 s (reference correctly excluded) |
+| `ref_audio` without `ref_text` | **400** with an actionable message |
+| 4 concurrent requests (`max_num_seqs: 4`) | 4× 200, distinct audio, no crosstalk |
+
+## Bugs this integration had to fix (for future maintainers)
+
+These all produced plausible-looking output before being caught, which is why
+the tests above assert on exact numbers rather than shapes:
+
+1. **KV cache shared across layers.** A single `M5KVCache` per stack fed every
+   layer; audio was coherent-looking garbage. Now one cache per layer.
+2. **`get_text_config()` picked up a frozen dataclass.** A config property named
+   `backbone` returning the frozen `M5StackSpec` made vLLM write `rope_theta`
+   onto it, aborting engine startup with
+   `FrozenInstanceError: cannot assign to field 'rope_theta'`. Renamed to
+   `backbone_spec` / `decoder_spec` and `get_text_config()` now returns `self`.
+3. **RoPE cos/sin were float32.** Multiplying bf16 activations by float32
+   cos/sin promoted the query to float32 while the KV cache stayed bf16, so
+   SDPA failed with a dtype mismatch on GPU. Cos/sin are now cast to the weight
+   dtype.
+4. **Codec encoder keys did not match.** The checkpoint names the conv encoder
+   `encoder.encoder.layers.*`; `transformers`' `MimiModel` nests it as
+   `encoder.encoder.encoder_seanet.layers.*`. 125 of 496 tensors loaded as
+   freshly-initialised weights -- decoding still worked, so only voice cloning
+   broke. `load_codec()` now re-keys them and raises if anything under
+   `encoder.` is still uninitialised.
+5. **`codec.device` was stale.** The tokenizer wrapper moves inputs to its own
+   `device` attribute; moving only `model.to(cuda)` left encode/decode with a
+   CPU/GPU mismatch.
+6. **Adapter dropped its parameters.** `tts_params` is not what the model reads;
+   the adapter must also set `prompt["additional_information"]`, otherwise the
+   stage sees empty text and returns silence (silent failure, HTTP 200).
+
+## Known limitations
+
+- `enforce_eager` only; the per-frame generator loop is not CUDA-graph captured.
+- The LM runs in the AR worker as an eager generator (no paged attention), which
+  is deliberate: 16 eager 512-wide transformer steps per frame are cheaper than
+  the codec decode that follows them.
+- ONNX export is upstream-only; vllm-omni serves the PyTorch path.
