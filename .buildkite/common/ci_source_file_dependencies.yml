@@ -1246,6 +1246,23 @@ source_file_dependencies:
     - vllm_omni/model_executor/stage_input_processors/moss_tts.py
     - vllm_omni/outputs/
 
+  tts_m5_tts_function:
+    - tests/assets/
+    - tests/e2e/offline_inference/test_m5_tts.py
+    - tests/helpers/assertions.py
+    - tests/helpers/media.py
+    - tests/helpers/runtime.py
+    - tests/helpers/stage_config.py
+    - tests/model_executor/models/m5_tts/
+    - tools/convert_m5_tts_checkpoint.py
+    - vllm_omni/config/
+    - vllm_omni/deploy/m5_tts.yaml
+    - vllm_omni/engine/
+    - vllm_omni/entrypoints/omni_base.py
+    - vllm_omni/entrypoints/openai/tts_adapters/m5_tts.py
+    - vllm_omni/model_executor/models/m5_tts/
+    - vllm_omni/transformers_utils/configs/m5_tts.py
+
   tts_moss_tts_nano_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - tests/assets/

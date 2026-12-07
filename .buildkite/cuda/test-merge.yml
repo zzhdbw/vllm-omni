@@ -117,6 +117,17 @@ steps:
 
       # LFM3 and VibeVoice require ModelRunnerV1 and are outside this V2 matrix.
 
+      - label: "TTS · M5-TTS Test"
+        source_file_dependencies: tts_m5_tts_function
+        timeout_in_minutes: 40
+        commands:
+          - export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+          - |
+            timeout 35m bash -c "
+              pytest -s -v tests/e2e/offline_inference/test_m5_tts.py -m 'advanced_model and cuda' --run-level 'advanced_model'
+            "
+        mirror_hardwares: l4_1
+
       - label: "TTS · Qwen3-TTS Base Test"
         source_file_dependencies: tts_qwen3_tts_cov
         # 40 -> 60: the coverage split runs the model twice.
