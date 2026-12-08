@@ -4,7 +4,8 @@
 
 Ported from ASLP-lab/M5-TTS ``conditioning.py`` (Apache-2.0); the control-token
 order and the post-processor template are reproduced verbatim because the
-checkpoint's final eight embedding rows are tied to them.
+checkpoint's final eight embedding rows are tied to them. Historic six-marker
+vocabularies lack the speaker pair and remain loadable as a legacy prefix.
 
 M5 does not read a bare sentence: every prompt is
 ``<|caption_begin|>..<|caption_end|><|accent_begin|>..<|accent_end|>
@@ -34,7 +35,6 @@ CONTROL_TOKENS: tuple[str, ...] = (
     "<|speaker_end|>",
 )
 
-#: Historic six-marker vocabularies lack the speaker pair; still loadable.
 LEGACY_CONTROL_TOKENS: tuple[str, ...] = CONTROL_TOKENS[:-2]
 
 

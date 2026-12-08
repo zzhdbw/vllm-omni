@@ -3,6 +3,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Convert an upstream M5-TTS bundle into a vLLM-Omni loadable one.
 
+Upstream stores the LM tokenizer under ``tokenizer/`` next to a
+``conditioning.json`` manifest.
+
 Upstream ``config.json`` carries only the five architecture fields and has no
 ``model_type``, which transformers' ``AutoConfig`` cannot resolve. vLLM-Omni
 resolves M5 through a registered ``M5TTSConfig`` (``model_type = "m5_tts"``),
@@ -25,8 +28,6 @@ import json
 import shutil
 from pathlib import Path
 
-#: Files that make up a usable bundle. Upstream stores the LM tokenizer under
-#: ``tokenizer/`` plus a ``conditioning.json`` manifest.
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.json", "merges.txt")
 _REQUIRED = ("model.safetensors", "config.json")
 

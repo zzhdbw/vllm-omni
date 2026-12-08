@@ -140,7 +140,8 @@ class M5TTSNetwork(nn.Module):
         """Predict one frame's codec ids, or ``None`` when the model emits EOS.
 
         Ids come back in upstream's ``codec_id + 1`` convention and are shifted
-        down here: the codec only understands ``0..2047``.
+        down here: the codec only understands ``0..2047``. EOS is the whole frame
+        being zero, not codebook 0 alone.
 
         ``depth_runner`` replays a captured CUDA graph for codebooks 1..N-1.
         Codebook 0 stays eager: its EOS-suppression flag changes per frame (only
@@ -154,12 +155,12 @@ class M5TTSNetwork(nn.Module):
             generator=generator,
             forbid_zero=forbid_eos,
         )
-        if int(c0) == 0:
-            return None
         if depth_runner is not None:
             frame = depth_runner.run(last_h, c0, top_k=top_k, temperature=temperature, generator=generator)
         else:
             frame = self.decode_frame_depth(last_h, c0, top_k=top_k, temperature=temperature, generator=generator)
+        if bool((frame == 0).all()):
+            return None
         return (frame - 1).clamp_(min=0, max=2047)
 
 

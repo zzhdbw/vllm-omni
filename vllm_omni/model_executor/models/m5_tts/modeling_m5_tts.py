@@ -22,6 +22,13 @@ so ``max_num_seqs > 1`` is safe.
 The codec itself is Qwen3-TTS's 12 Hz tokenizer (the M5 checkpoint declares
 ``model_type = "qwen3_tts_tokenizer_12hz"``), so encode/decode go through the
 existing ``qwen3_tts`` implementation instead of a second vendored codec.
+
+Defaults mirror upstream ``inference.py``: temperature 0.9, top-k 10, 40 s of
+audio (``max_audio_length_ms``), and the final 0.1 s discarded because the EOS
+frame decodes into it. The opening ``_MIN_FRAMES_BEFORE_EOS`` frames suppress the
+end-of-speech id so a hesitant start cannot truncate the utterance. Codec chunks
+are decoded 8 frames (640 ms) at a time with 32 frames of left context, which
+keeps chunk boundaries inaudible at a fraction of a full-prefix re-decode.
 """
 
 from __future__ import annotations
@@ -46,22 +53,12 @@ from .m5_tts_network import M5TTSNetwork
 
 logger = init_logger(__name__)
 
-#: Upstream ``Generator.generate`` defaults (``inference.py``).
 _DEFAULT_TEMPERATURE = 0.9
 _DEFAULT_TOP_K = 10
-#: Frames whose codebook-0 EOS is suppressed, so a hesitant opening cannot
-#: truncate the utterance to nothing (upstream ``min_tokens``).
 _MIN_FRAMES_BEFORE_EOS = 6
-#: 40 s of audio, matching upstream ``max_audio_length_ms`` default.
 _DEFAULT_MAX_NEW_FRAMES = 500
-#: Frames decoded per codec call. 8 frames = 640 ms: long enough that codec
-#: overhead stays amortised, short enough that time-to-first-audio is ~0.6 s.
 _DEFAULT_CODEC_CHUNK_FRAMES = 8
-#: Frames of left context re-decoded with each chunk. The codec transformer is
-#: slid over 72 frames; 32 keeps chunk boundaries inaudible at a fraction of
-#: the cost of a full-prefix re-decode.
 _DEFAULT_CODEC_LEFT_CONTEXT_FRAMES = 32
-#: Upstream discards the final 0.1 s, which the EOS frame decodes into.
 _TAIL_TRIM_SECONDS = 0.1
 
 
@@ -71,6 +68,91 @@ def _pick(info: dict, key: str, default):
     if isinstance(val, (list, tuple)) and len(val) > 0:
         return val[0]
     return val if val is not None else default
+
+
+def _request_key(info: dict) -> str:
+    """Key per-request state by the engine's own request id.
+
+    ``global_request_id`` arrives list-wrapped, so stringifying it directly
+    yielded a key like ``"['speech-abc']"``. ``on_requests_finished`` then popped
+    the bare ``"speech-abc"``, missed, and leaked the generator plus its KV
+    cache on every abort or cancellation. ``req_id`` is the scalar the engine
+    uses for both callbacks.
+    """
+    req_id = info.get("req_id")
+    if req_id is None:
+        req_id = _pick(info, "global_request_id", None)
+    if req_id is None:
+        req_id = info.get("_omni_req_id")
+    return str(req_id if req_id is not None else id(info))
+
+
+def _sampling_param(info: dict, key: str, attr: str, default):
+    """Resolve one sampling value from the three places it can arrive.
+
+    Precedence: an explicit ``additional_information`` entry (offline callers set
+    it directly) > ``SamplingParams.extra_args[key]`` (where the serving layer
+    puts request ``extra_params``) > the native ``SamplingParams`` attribute
+    (temperature and seed are first-class fields) > the model default.
+    ``SamplingParams.top_k`` defaults to -1 ("disabled"); M5 is top-k only, so
+    callers fall back to the checkpoint default for non-positive values.
+    """
+    if info.get(key) is not None:
+        return _pick(info, key, default)
+    params = info.get("sampling_params")
+    if params is None:
+        return default
+    extra = getattr(params, "extra_args", None)
+    if isinstance(extra, dict) and extra.get(key) is not None:
+        return extra[key]
+    value = getattr(params, attr, None)
+    return default if value is None else value
+
+
+def _prepare_reference_audio(wav_list, sample_rate: int, target_sample_rate: int):
+    """Match upstream ``M5-TTS/inference.py::prepare_prompt`` before encoding.
+
+    Upstream does not hand the raw reference clip to the codec: it mixes to mono,
+    resamples to the codec rate, peak-normalises, cuts at gaps of >=150 ms and
+    pads each speech segment by 50 ms. Feeding the raw clip produces reference
+    codes from a different distribution than the model was trained on, which
+    degrades clone similarity without failing loudly.
+    """
+    import numpy as np
+    import torch
+    import torchaudio
+
+    audio = np.asarray(wav_list, dtype=np.float32)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=-1)
+
+    if audio.size == 0 or not np.isfinite(audio).all() or float(np.abs(audio).max()) == 0.0:
+        raise ValueError("Reference audio must be nonempty, finite and non-silent")
+
+    if int(sample_rate) != int(target_sample_rate):
+        audio = (
+            torchaudio.functional.resample(torch.from_numpy(audio), int(sample_rate), int(target_sample_rate))
+            .cpu()
+            .numpy()
+        )
+
+    audio = audio / (np.abs(audio).max() + 1e-8)
+    threshold = 0.02 if len(audio) / target_sample_rate > 10 else 0.015
+    speech = np.flatnonzero(np.abs(audio) > threshold)
+    if not speech.size:
+        raise ValueError("Reference audio contains no speech above the silence threshold")
+
+    gap = int(0.15 * target_sample_rate)
+    cuts = np.flatnonzero(np.diff(speech) - 1 >= gap)
+    starts = np.r_[speech[0], speech[cuts + 1]]
+    final_end = speech[-1] + 1 if len(audio) - speech[-1] - 1 >= gap else len(audio)
+    ends = np.r_[speech[cuts] + 1, final_end]
+    padding = int(0.05 * target_sample_rate)
+
+    processed = np.concatenate(
+        [audio[max(0, start - padding) : min(len(audio), end + padding)] for start, end in zip(starts, ends)]
+    )
+    return np.ascontiguousarray(processed, dtype=np.float32)
 
 
 def _load_safetensors_state(path: str) -> dict[str, torch.Tensor]:
@@ -140,15 +222,6 @@ def normalize_text(text: str, *, lang: str | None = None, accent: str | None = N
         return text
 
 
-#: ``ASLP-lab/M5-TTS-Audio-Tokenizer`` was exported from the reference
-#: implementation, whose module tree is one level shallower than the one
-#: ``transformers``' ``MimiModel`` wrapper builds. Without this remap the
-#: **entire conv encoder** loads as freshly-initialised weights: decoding still
-#: works (the decoder keys line up), so the breakage is invisible until voice
-#: cloning emits noise from garbage reference codes.
-#:
-#: Verified against the released checkpoint: 125 of 496 tensors are affected
-#: and the remap leaves 0 missing / 0 unexpected.
 _ENCODER_KEY_REMAP: tuple[tuple[str, str], ...] = (
     ("encoder.encoder.layers.", "encoder.encoder.encoder_seanet.layers."),
     ("encoder.encoder_transformer.", "encoder.encoder.encoder_transformer."),
@@ -169,6 +242,15 @@ def _remap_codec_encoder_keys(state_dict: dict[str, torch.Tensor]) -> dict[str, 
 
 def _repair_codec_encoder(codec: Any, codec_path: str) -> int:
     """Load the encoder weights that the default key mapping misses.
+
+    ``ASLP-lab/M5-TTS-Audio-Tokenizer`` was exported from the reference
+    implementation, whose module tree is one level shallower than the one
+    ``transformers``' ``MimiModel`` wrapper builds, so without the remap the
+    entire conv encoder loads as freshly-initialised weights. Decoding still
+    works (the decoder keys line up), which means the breakage stays invisible
+    until voice cloning emits noise from garbage reference codes. Verified
+    against the released checkpoint: 125 of 496 tensors are affected and the
+    remap leaves 0 missing / 0 unexpected.
 
     Returns the number of tensors written. Raises if anything under
     ``encoder.`` remains uninitialised afterwards -- silently random encoder
@@ -238,17 +320,16 @@ class _M5StreamState:
 
     Codes are kept as one row per frame (not per-frame blocks) so the codec's
     left-context window can slice across the reference/generated boundary
-    without reassembling tensors.
+    without reassembling tensors. ``n_context`` counts the head rows that are
+    reference audio and must never be emitted; ``decoded_frames`` is the absolute
+    index of the next row the codec has not decoded yet.
     """
 
     backbone_cache: Any
     prompt_frames: int
-    #: One ``[16]`` codec-id row per frame: context first, then generated.
     code_rows: list[torch.Tensor] = field(default_factory=list)
-    #: Rows at the head that are reference audio and must never be emitted.
     n_context: int = 0
     n_generated: int = 0
-    #: Absolute index of the next row the codec has not decoded yet.
     decoded_frames: int = 0
     pending_tail: torch.Tensor | None = None
     rng: torch.Generator | None = None
@@ -366,10 +447,8 @@ class M5TTSForGeneration(nn.Module):
         wav_list, sr = self._unwrap_ref_audio(raw)
         import numpy as np
 
-        audio = np.asarray(wav_list, dtype=np.float32)
-        if audio.ndim > 1:
-            audio = audio.mean(axis=-1)
-        encoded = self.codec.encode(audio, sr=sr)
+        audio = _prepare_reference_audio(wav_list, sample_rate=sr, target_sample_rate=self._sample_rate)
+        encoded = self.codec.encode(audio, sr=self._sample_rate)
         codes = encoded.audio_codes[0]
         if isinstance(codes, torch.Tensor):
             codes = codes.detach().cpu().numpy()
@@ -499,8 +578,9 @@ class M5TTSForGeneration(nn.Module):
         accent = _pick(info, "accent", None)
         text = normalize_text(text, lang=lang, accent=accent)
 
-        temperature = float(_pick(info, "temperature", _DEFAULT_TEMPERATURE))
-        top_k = int(_pick(info, "top_k", _DEFAULT_TOP_K))
+        temperature = float(_sampling_param(info, "temperature", "temperature", _DEFAULT_TEMPERATURE))
+        raw_top_k = int(_sampling_param(info, "top_k", "top_k", _DEFAULT_TOP_K))
+        top_k = raw_top_k if raw_top_k > 0 else _DEFAULT_TOP_K
         max_new_frames = int(_pick(info, "max_new_frames", _DEFAULT_MAX_NEW_FRAMES))
         chunk_frames = int(_pick(info, "codec_chunk_frames", _DEFAULT_CODEC_CHUNK_FRAMES))
         left_ctx = int(_pick(info, "codec_left_context_frames", _DEFAULT_CODEC_LEFT_CONTEXT_FRAMES))
@@ -509,7 +589,8 @@ class M5TTSForGeneration(nn.Module):
         if not 1 <= top_k <= self.config.audio_vocab_size:
             raise ValueError(f"top_k must be in [1, {self.config.audio_vocab_size}], got {top_k}")
 
-        seed = _pick(info, "seed", None)
+        seed_raw = _sampling_param(info, "seed", "seed", None)
+        seed = None if seed_raw is None else int(seed_raw)
         rng = None
         if seed is not None:
             rng = torch.Generator(device=self._device)
@@ -628,7 +709,7 @@ class M5TTSForGeneration(nn.Module):
                 last_chunk_flags.append(True)
                 continue
 
-            request_key = str(info.get("global_request_id") or info.get("_omni_req_id") or id(info))
+            request_key = _request_key(info)
             if request_key not in self._stream_gens:
                 self._stream_gens[request_key] = self._create_stream_gen(info)
 

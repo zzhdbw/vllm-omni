@@ -38,8 +38,6 @@ from __future__ import annotations
 import torch
 
 _TEMPERATURE_FLOOR = 1e-5
-#: Executions of each step before capture, so lazy workspace allocation (SDPA,
-#: topk) happens outside the graph instead of invalidating the capture.
 _WARMUP_ITERATIONS = 3
 
 
@@ -50,13 +48,28 @@ def _gumbel_noise(shape: tuple[int, ...], generator: torch.Generator | None, dev
 
 
 class M5DepthGraphRunner:
-    """Replay the depth-decoder loop for one frame from captured graphs."""
+    """Replay the depth-decoder loop for one frame from captured graphs.
+
+    Buffers, all shared across the captured graphs of one ``top_k``:
+
+    * ``prefix`` -- two-position input for graph 0, ``[h_t, embed(c0)]``.
+    * ``x`` -- single-position input for the remaining graphs; each writes the
+      embedding its successor consumes.
+    * ``codes`` -- sampled ids in the ``codec_id + 1`` convention that matches
+      ``sample_top_k``.
+    * ``noise`` -- per-prediction Gumbel noise, refreshed once per frame outside
+      the graph.
+    * ``inv_temp`` -- inverse temperature, written outside the graph so it can
+      vary per request without re-capture.
+    * ``cache`` -- shared K/V storage; each graph writes at its own baked offset.
+
+    ``num_graphs`` is ``num_steps - 1``: the first graph consumes the two-position
+    prefix and the rest consume one position each.
+    """
 
     def __init__(self, network, *, num_steps: int) -> None:
         self.network = network
         self.num_steps = int(num_steps)
-        #: ``num_steps - 1`` predictions -> that many graphs (the first one
-        #: consumes the two-position prefix).
         self.num_graphs = max(0, self.num_steps - 1)
         self._graphs: dict[int, list[torch.cuda.CUDAGraph]] = {}
 
@@ -65,20 +78,13 @@ class M5DepthGraphRunner:
         self.dtype = weight.dtype
         spec = network.decoder.spec
 
-        #: Two-position prefix for graph 0: ``[h_t, embed(c0)]``.
         self.prefix = torch.zeros(2, spec.hidden_size, device=self.device, dtype=self.dtype)
-        #: Single-position input for the remaining graphs; each writes the next
-        #: embedding for its successor.
         self.x = torch.zeros(1, spec.hidden_size, device=self.device, dtype=self.dtype)
-        #: Sampled ids, ``codec_id + 1`` convention (matching ``sample_top_k``).
         self.codes = torch.zeros(self.num_steps, device=self.device, dtype=torch.long)
-        #: Per-prediction Gumbel noise, refreshed once per frame outside the graph.
         self.noise = torch.zeros(self.num_steps, network.config.audio_vocab_size, device=self.device)
-        #: Inverse temperature, written outside the graph so it can vary per request.
         self.inv_temp = torch.ones(1, device=self.device)
         self._prefix_positions = torch.tensor([0, 1], device=self.device)
         self._positions = [torch.tensor([i], device=self.device) for i in range(2, self.num_steps + 1)]
-        #: Shared K/V storage; each captured graph writes at its own baked offset.
         self.cache = network.decoder.new_cache(self.num_steps + 1)
 
     def _step(self, graph_index: int, top_k: int) -> None:

@@ -7,6 +7,8 @@ crash: RoPE rescaling, cached-vs-full attention equivalence, the depth
 decoder's position budget, and the released parameter counts.
 """
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -199,6 +201,48 @@ def test_predict_frame_returns_codec_range():
             assert int(frame.max()) <= 2047
 
 
+def test_eos_requires_a_whole_zero_frame(monkeypatch):
+    """``c0 == 0`` alone must not end the utterance.
+
+    Upstream breaks on ``torch.all(sample == 0)``. Stopping as soon as codebook 0
+    hit the EOS id truncated speech whose depth codebooks were still non-zero.
+    """
+    import vllm_omni.model_executor.models.m5_tts.m5_tts_network as network_mod
+
+    cfg = _tiny_config()
+    net = M5TTSNetwork(cfg).eval()
+    last_h = torch.randn(cfg.backbone_spec.hidden_size)
+
+    monkeypatch.setattr(network_mod, "sample_top_k", lambda *a, **k: torch.tensor(0))
+    monkeypatch.setattr(
+        net,
+        "decode_frame_depth",
+        lambda *a, **k: torch.tensor([0, 1] + [0] * (cfg.audio_num_codebooks - 2)),
+    )
+
+    with torch.inference_mode():
+        frame = net.predict_frame(last_h, top_k=4, temperature=1.0, generator=None, forbid_eos=False)
+
+    assert frame is not None
+    assert frame.shape == (cfg.audio_num_codebooks,)
+
+
+def test_all_zero_frame_is_eos(monkeypatch):
+    import vllm_omni.model_executor.models.m5_tts.m5_tts_network as network_mod
+
+    cfg = _tiny_config()
+    net = M5TTSNetwork(cfg).eval()
+    last_h = torch.randn(cfg.backbone_spec.hidden_size)
+
+    monkeypatch.setattr(network_mod, "sample_top_k", lambda *a, **k: torch.tensor(0))
+    monkeypatch.setattr(
+        net, "decode_frame_depth", lambda *a, **k: torch.zeros(cfg.audio_num_codebooks, dtype=torch.long)
+    )
+
+    with torch.inference_mode():
+        assert net.predict_frame(last_h, top_k=4, temperature=1.0, generator=None, forbid_eos=False) is None
+
+
 def test_sample_top_k_forbid_zero_blocks_eos():
     """Upstream's ``need_finish`` guard: id 0 must be unreachable early on."""
     logits = torch.zeros(64)
@@ -218,6 +262,123 @@ def test_sample_top_k_restricts_support():
         for _ in range(200):
             seen.add(int(sample_top_k(logits, top_k=3, temperature=1.0, generator=generator)))
     assert seen <= {97, 98, 99}
+
+
+def test_request_key_unwraps_list_wrapped_ids():
+    """State must key off the scalar id the engine uses for ``on_requests_finished``.
+
+    ``global_request_id`` is list-wrapped by the engine; stringifying it directly
+    produced ``"['speech-abc']"``, so cleanup looked for ``"speech-abc"``, missed,
+    and leaked the generator plus its KV cache on every cancellation.
+    """
+    from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import _request_key
+
+    assert _request_key({"req_id": "speech-abc"}) == "speech-abc"
+    assert _request_key({"global_request_id": ["speech-abc"]}) == "speech-abc"
+    assert _request_key({"global_request_id": "speech-abc"}) == "speech-abc"
+    assert _request_key({"_omni_req_id": "speech-abc"}) == "speech-abc"
+    assert "[" not in _request_key({"global_request_id": ["speech-abc"]})
+
+
+def test_abort_closes_stream_generator():
+    """Cancelling a request must run the generator's ``finally`` and drop state."""
+    import torch
+
+    from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import M5TTSForGeneration
+
+    closed: list[bool] = []
+
+    def gen():
+        try:
+            yield torch.zeros(1)
+        finally:
+            closed.append(True)
+
+    model = M5TTSForGeneration.__new__(M5TTSForGeneration)
+    torch.nn.Module.__init__(model)
+    model._stream_gens = {"req-a": gen()}
+    next(model._stream_gens["req-a"])
+
+    model.on_requests_finished({"req-a"})
+
+    assert model._stream_gens == {}
+    assert closed == [True]
+
+
+def test_reference_audio_matches_upstream_prepare_prompt():
+    """The vendored clip must come out of preprocessing like upstream's.
+
+    Upstream ``inference.py::prepare_prompt`` resamples, peak-normalises, cuts at
+    >=150 ms gaps and pads each segment by 50 ms. Skipping it fed the codec a
+    reference from a different distribution than training, which degrades clone
+    similarity without any error. Numbers below were recomputed against the
+    upstream implementation for this exact asset.
+    """
+    import soundfile as sf
+
+    from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import _prepare_reference_audio
+
+    asset = Path(__file__).resolve().parents[3] / "assets" / "qwen3_tts" / "clone_2.wav"
+    wav, sr = sf.read(str(asset), dtype="float32", always_2d=True)
+    wav = wav.mean(axis=1)
+    assert abs(len(wav) / sr - 8.08) < 0.02
+
+    processed = _prepare_reference_audio(wav, sample_rate=sr, target_sample_rate=24000)
+
+    assert processed.ndim == 1
+    assert abs(len(processed) / 24000 - 5.86) < 0.05
+    assert abs(float(abs(processed).max()) - 1.0) < 1e-6
+
+
+def test_reference_audio_is_trimmed_and_normalized():
+    """Synthetic case: leading/trailing silence goes away and peak hits 1.0."""
+    import numpy as np
+
+    from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import _prepare_reference_audio
+
+    sample_rate = 24000
+    raw = np.zeros(sample_rate * 3, dtype=np.float32)
+    raw[sample_rate : sample_rate * 2] = 0.25
+
+    processed = _prepare_reference_audio(raw, sample_rate, sample_rate)
+
+    assert len(processed) < len(raw) - sample_rate // 2
+    assert abs(float(abs(processed).max()) - 1.0) < 1e-6
+
+
+def test_silent_reference_audio_is_rejected():
+    import numpy as np
+
+    from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import _prepare_reference_audio
+
+    with pytest.raises(ValueError, match="nonempty, finite and non-silent"):
+        _prepare_reference_audio(np.zeros(24000, dtype=np.float32), 24000, 24000)
+
+
+def test_sampling_param_precedence():
+    """Request sampling reaches the model from any of the three carriers.
+
+    Offline callers put values straight on ``additional_information``; the
+    serving layer puts first-class overrides on ``SamplingParams`` and request
+    ``extra_params`` on ``SamplingParams.extra_args``. Reading only one of those
+    silently ignored request temperature, top-k and seed -- reproduced by two
+    ``seed=42`` requests returning different WAVs.
+    """
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import _sampling_param
+
+    defaults = {"temperature": 0.9, "top_k": 10, "seed": None}
+    params = SimpleNamespace(temperature=0.3, top_k=-1, seed=1234, extra_args={"top_k": 7})
+
+    assert _sampling_param({}, "temperature", "temperature", 0.9) == 0.9
+    assert _sampling_param({"sampling_params": params}, "temperature", "temperature", 0.9) == 0.3
+    assert _sampling_param({"sampling_params": params}, "top_k", "top_k", 10) == 7
+    assert _sampling_param({"sampling_params": params}, "seed", "seed", None) == 1234
+    assert _sampling_param({"temperature": 0.5, "sampling_params": params}, "temperature", "temperature", 0.9) == 0.5
+    assert _sampling_param({"seed": [99]}, "seed", "seed", None) == 99
+    assert _sampling_param({}, "seed", "seed", None) is None
+    assert set(defaults) == {"temperature", "top_k", "seed"}
 
 
 def test_released_parameter_count():

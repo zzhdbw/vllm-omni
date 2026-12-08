@@ -205,6 +205,16 @@ steps:
         # real weights and a GPU, and live outside tests/e2e/.
         commands:
           - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
+          # Upstream config.json has no model_type: materialise a converted
+          # bundle and point the model-level tests at it.
+          - |
+            set -euo pipefail
+            export M5_TTS_MODEL="${M5_TTS_MODEL:-/tmp/M5-TTS-50M-CustomVoice}"
+            if [ ! -f "${M5_TTS_MODEL}/config.json" ]; then
+              python tools/convert_m5_tts_checkpoint.py \
+                --src ASLP-lab/M5-TTS-50M-CustomVoice --dst "${M5_TTS_MODEL}" --force
+            fi
+            export M5_TTS_LM_REPO="${M5_TTS_MODEL}"
           - pytest -s -v tests/model_executor/models/m5_tts/ -m "full_model and cuda" --run-level "full_model"
           # The e2e cases are L3-marked (they also run on merge); run them here
           # as well so a nightly failure is attributable without bisecting.

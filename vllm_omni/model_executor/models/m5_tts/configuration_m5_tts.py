@@ -20,6 +20,16 @@ The speech codec is a **separate** checkpoint and is byte-compatible with the
 Qwen3-TTS 12 Hz tokenizer (``model_type = "qwen3_tts_tokenizer_12hz"``), which
 is why this integration reuses ``qwen3_tts.tokenizer_12hz`` for encode/decode
 instead of vendoring a second codec.
+
+Frame and vocabulary constants, and where they come from:
+
+* The audio vocabulary is 2051 wide: codec ids are ``0..2047``, the model
+  reserves 0 for end-of-speech and stores ``codec_id + 1``.
+* Every released checkpoint emits 16 codebooks per frame.
+* The codec's encoder downsamples 1920 samples at 24 kHz, i.e. exactly 12.5
+  frames per second (80 ms per frame), so one frame is 1920 samples.
+* The text vocabulary is a 129,984-entry Llama-3 BPE base plus eight appended
+  conditioning markers, padded to 129,992.
 """
 
 from __future__ import annotations
@@ -28,24 +38,16 @@ from dataclasses import dataclass
 
 from transformers import PretrainedConfig
 
-#: Audio vocabulary per codebook. Codec ids are 0..2047; the model reserves 0
-#: for end-of-speech and stores ``codec_id + 1``, so the table is 2051 wide.
 AUDIO_VOCAB_SIZE = 2048 + 3
 
-#: Codebooks per frame (RVQ depth) for every released M5 checkpoint.
 AUDIO_NUM_CODEBOOKS = 16
 
-#: Codec frame rate. The 12 Hz tokenizer's encoder downsample is 1920 samples
-#: at 24 kHz, i.e. exactly 12.5 frames per second (80 ms per frame).
 FRAME_RATE = 12.5
 
-#: Waveform samples produced per codec frame (24000 / 12.5).
 SAMPLES_PER_FRAME = 1920
 
 DEFAULT_SAMPLE_RATE = 24000
 
-#: Text vocabulary of the released tokenizer bundle: a 129,984-entry Llama-3
-#: BPE base plus eight appended conditioning markers, padded to 129,992.
 DEFAULT_TEXT_VOCAB_SIZE = 129992
 
 
@@ -70,9 +72,6 @@ class M5StackSpec:
         return self.hidden_size // self.num_heads
 
 
-#: Upstream ``m5/model/flavors.py``. The names are the *stack* parameter
-#: counts, not LLaMA family sizes: ``llama-30M`` is an 8x512 stack of ~30.4M
-#: params. Shaped here so a checkpoint resolves without trusting remote code.
 FLAVORS: dict[str, M5StackSpec] = {
     "llama-20M": M5StackSpec(5, 512, 8, 2, 2048),
     "llama-30M": M5StackSpec(8, 512, 8, 2, 2048),
@@ -132,9 +131,6 @@ class M5TTSConfig(PretrainedConfig):
         self.tokenizer_subdir = tokenizer_subdir
         self.max_sequence_length = int(max_sequence_length)
         self.stop_token_id = int(stop_token_id)
-        #: Replay the depth-decoder frame loop from captured CUDA graphs.
-        #: Set false (or export M5_TTS_DISABLE_CUDA_GRAPH=1) to force the eager
-        #: path, e.g. on backends without CUDA graph support.
         self.use_cuda_graph = bool(use_cuda_graph)
         self.hidden_size = self.backbone_spec.hidden_size
         self.vocab_size = self.text_vocab_size

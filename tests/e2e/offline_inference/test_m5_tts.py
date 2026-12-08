@@ -3,7 +3,11 @@
 """E2E offline inference tests for the M5-TTS single-stage pipeline.
 
 Needs a *converted* M5 bundle (see ``tools/convert_m5_tts_checkpoint.py``),
-because upstream ``config.json`` has no ``model_type``. Point ``M5_TTS_MODEL``
+because upstream ``config.json`` has no ``model_type``.
+
+``REF_TEXT`` is the transcript of the vendored ``clone_2.wav`` clip, the same
+asset the Qwen3-TTS e2e tests use. M5 has no embedding-only clone path, so the
+exact transcript is part of the request contract. Point ``M5_TTS_MODEL``
 at either released checkpoint; the custom-voice cases need
 ``M5-TTS-50M-CustomVoice`` and the cloning cases need
 ``M5-TTS-50M-VoiceClone``. Cases whose checkpoint is absent are skipped rather
@@ -25,7 +29,7 @@ from tests.helpers.runtime import OmniRunner
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni import Omni
 
-MODEL_NAME = os.environ.get("M5_TTS_MODEL", "ASLP-lab/M5-TTS-50M-CustomVoice")
+MODEL_NAME = os.environ.get("M5_TTS_MODEL")
 STAGE_CONFIG = get_deploy_config_path("m5_tts.yaml")
 
 _OMNI_RUNNER_PARAM = (MODEL_NAME, STAGE_CONFIG, {})
@@ -38,9 +42,6 @@ pytestmark = [
 
 SAMPLE_RATE = 24000
 REF_AUDIO = Path(__file__).resolve().parents[2] / "assets" / "qwen3_tts" / "clone_2.wav"
-#: Transcript of ``tests/assets/qwen3_tts/clone_2.wav`` -- the same vendored clip
-#: the Qwen3-TTS e2e tests use. M5 has no embedding-only clone path, so the exact
-#: transcript is part of the request contract and a placeholder will not do.
 REF_TEXT = "Okay. Yeah. I resent you. I love you. I respect you. But you know what? You blew it! And thanks to you."
 
 DEFAULT_SAMPLING = SamplingParams(
@@ -51,6 +52,16 @@ DEFAULT_SAMPLING = SamplingParams(
     seed=42,
     detokenize=False,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def require_converted_bundle() -> None:
+    if not MODEL_NAME:
+        pytest.fail(
+            "M5_TTS_MODEL must point to a converted M5-TTS bundle; run "
+            "`python tools/convert_m5_tts_checkpoint.py --src <hub id> --dst <dir>` first",
+            pytrace=False,
+        )
 
 
 def _is_custom_voice_bundle() -> bool:

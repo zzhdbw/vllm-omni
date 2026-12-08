@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """M5-TTS serving adapter for ``/v1/audio/speech``.
 
+``_PLACEHOLDER_TOKENS`` only sizes scheduler bookkeeping: the stage tokenizes
+and builds the real 17-wide frames itself.
+
 Two modes, matching upstream ``inference.py``:
 
 * **Custom voice** -- text only. The checkpoint's fine-tuned speaker is
@@ -12,6 +15,7 @@ Two modes, matching upstream ``inference.py``:
   embedding-only clone path, so ``ref_text`` is mandatory.
 """
 
+import math
 from typing import TYPE_CHECKING, Any
 
 from vllm.inputs import tokens_input
@@ -27,8 +31,6 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import (
 if TYPE_CHECKING:
     from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 
-#: Placeholder length for the engine prompt. The stage tokenizes and builds
-#: the real 17-wide frames itself; this only sizes scheduler bookkeeping.
 _PLACEHOLDER_TOKENS = 64
 
 
@@ -38,9 +40,8 @@ class M5TTSAdapter(ARTTSAdapter):
 
     stage_keys = frozenset({"m5_tts"})
     name = "m5_tts"
-    #: Sampling is checkpoint-tuned (temperature 0.9 / top-k 10); the request
-    #: temperature reaches the model through ``extra_args`` instead.
     max_new_tokens_max = 1200
+    supported_sampling_keys = frozenset({"temperature", "top_k"})
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         server = self.ctx.server
@@ -49,6 +50,25 @@ class M5TTSAdapter(ARTTSAdapter):
             return err
         if not request.input or not request.input.strip():
             return "Input text cannot be empty"
+
+        temperature = request.temperature
+        if temperature is not None and (not math.isfinite(float(temperature)) or float(temperature) <= 0):
+            return "temperature must be positive and finite"
+
+        if request.repetition_penalty is not None:
+            return "M5-TTS does not implement repetition_penalty"
+
+        extra = request.extra_params or {}
+        unsupported = set(extra) - self.supported_sampling_keys
+        if unsupported:
+            return f"Unsupported M5-TTS extra_params: {', '.join(sorted(unsupported))}"
+        if "top_k" in extra:
+            try:
+                top_k = int(extra["top_k"])
+            except (TypeError, ValueError):
+                return "extra_params.top_k must be an integer"
+            if top_k < 1:
+                return "extra_params.top_k must be >= 1"
 
         if request.ref_audio is not None:
             fmt_err = server._validate_ref_audio_format(request.ref_audio)
@@ -121,14 +141,24 @@ class M5TTSAdapter(ARTTSAdapter):
     ) -> list:
         del prompt, request_id
         sampling_params_list = apply_max_new_tokens(sampling_params_list, request)
-        if sampling_params_list and request.temperature is not None:
-            import copy
+        if not sampling_params_list:
+            return sampling_params_list
 
-            sampling_params_list = copy.deepcopy(sampling_params_list)
-            stage0 = sampling_params_list[0]
-            if stage0.extra_args is None:
-                stage0.extra_args = {}
-            stage0.extra_args.setdefault("temperature", float(request.temperature))
+        import copy
+
+        overrides: dict[str, object] = {}
+        if request.temperature is not None:
+            overrides["temperature"] = float(request.temperature)
+        extra = request.extra_params or {}
+        if extra.get("top_k") is not None:
+            overrides["top_k"] = int(extra["top_k"])
+        if not overrides:
+            return sampling_params_list
+
+        sampling_params_list = copy.deepcopy(sampling_params_list)
+        stage0 = sampling_params_list[0]
+        for key, value in overrides.items():
+            setattr(stage0, key, value)
         return sampling_params_list
 
 

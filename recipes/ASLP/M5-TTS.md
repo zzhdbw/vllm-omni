@@ -63,7 +63,7 @@ Key fields and why:
 | `enforce_eager` | `true` | Stage-level setting: the model drives its own generator loop rather than vLLM's paged decode path. The loop's hot part (the 15-step depth decoder) is CUDA-graph captured inside the model — see [CUDA graph acceleration](#cuda-graph-acceleration). |
 | `gpu_memory_utilization` | `0.2` | Measured footprint is 1.6 GiB of GPU memory (150M LM in bf16 + 170M codec in fp32 + activations); 0.2 of an 80 GiB card leaves headroom on a shared GPU. |
 | `trust_remote_code` | `false` | `m5_tts` resolves through vllm-omni's registered `AutoConfig`; remote code would bypass it. |
-| `max_num_seqs` | `4` | Per-request KV cache / RNG / codec state is keyed by request id, so concurrency is safe and lets requests pipeline. Each request owns its own graph buffers, so this does not serialise on the captured loop. |
+| `max_num_seqs` | `4` | Per-request KV cache / RNG / codec state is keyed by request id. The stage worker still replays the single shared depth-graph runner serially, so this allows request interleaving, not parallel graph replay. |
 | `skip_mm_profiling` | `true` | No multimodal preprocessor to profile. |
 
 The codec (`ASLP-lab/M5-TTS-Audio-Tokenizer`) is downloaded on first load.
@@ -185,7 +185,7 @@ transformers 5.22.2) on one A800-80GB:
 | `/v1/audio/speech` `stream=true` PCM | 200, 1.69 s, finite |
 | Voice cloning via API (`ref_audio` + `ref_text`) | 200, 3.98 s (reference correctly excluded) |
 | `ref_audio` without `ref_text` | **400** with an actionable message |
-| 4 concurrent requests (`max_num_seqs: 4`) | 4× 200, distinct audio, no crosstalk |
+| Concurrent requests at `max_num_seqs: 4` | 3 prompts in flight, all 200, distinct audio, no crosstalk |
 
 ## Bugs this integration had to fix (for future maintainers)
 
@@ -229,7 +229,7 @@ temperature 0.9 / top-k 10, default deploy config):
 | RTF (wall / audio) | 0.80 | **0.22-0.23** | 3.5x |
 | Real-time factor | 1.25x realtime | **4.3-4.5x realtime** | — |
 | Cost per 80 ms frame | 64 ms | **17.9 ms** | 3.6x |
-| 4 concurrent requests, aggregate RTF | 0.80 | 0.24-0.25 | — |
+| Aggregate RTF at max_concurrency 4 (3 prompts) | 0.80 | 0.68 | — |
 
 Other measured numbers:
 
@@ -241,11 +241,12 @@ Other measured numbers:
 
 Two caveats worth knowing before quoting these:
 
-- Concurrency does **not** raise aggregate throughput here. Four parallel
-  requests take ~1.5x the wall time of one and land at the same aggregate RTF,
-  because a request's AR loop runs serially in the stage worker and the GPU is
-  already far from saturated at batch 1. The win is per-request latency, not
-  batching.
+- Concurrency does **not** raise aggregate throughput here. Parallel requests
+  take proportionally longer and land at a worse aggregate RTF, because a
+  request's AR loop runs serially in the stage worker against one shared
+  depth-graph runner, and the GPU is already far from saturated at batch 1. The
+  win is per-request latency, not batching. The measured sweep used 3 prompts at
+  `max_concurrency: 4`, i.e. 3 requests in flight, not 4.
 - These are GPU numbers. Upstream reports 0.653 RTF for four-core **CPU**
   streaming; the two are not comparable, and this integration does not target
   the CPU path.

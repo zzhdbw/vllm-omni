@@ -30,8 +30,6 @@ from vllm_omni.model_executor.models.m5_tts.m5_tts_network import M5TTSNetwork
 pytestmark = [pytest.mark.full_model, pytest.mark.tts]
 
 LM_REPO = os.environ.get("M5_TTS_LM_REPO", "ASLP-lab/M5-TTS-50M-CustomVoice")
-#: torch's LlamaModel needs orig_max < max_position_embeddings; the checkpoint
-#: uses orig 2048 with factor 32, so give the reference model headroom.
 _REF_MAX_POS = 4096
 
 
@@ -50,7 +48,9 @@ def _reference_llama(spec, state_dict: dict[str, torch.Tensor], prefix: str):
     """Build a stock transformers LlamaModel from the M5-prefixed weights.
 
     Only the unused token embedding and derived rotary buffers may stay absent
-    after the load.
+    after the load. ``_REF_MAX_POS`` exceeds the checkpoint's rope original max
+    (2048 with factor 32) because torch's LlamaModel requires
+    ``orig_max < max_position_embeddings``.
     """
     from transformers import LlamaConfig, LlamaModel
 

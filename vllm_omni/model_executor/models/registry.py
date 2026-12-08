@@ -437,7 +437,6 @@ _OMNI_MODELS = {
         "covo_audio_code2wav",
         "CovoAudioCode2WavForConditionalGeneration",
     ),
-    ## M5-TTS (ASLP-lab): 50M backbone + local MTP depth decoder + Qwen3-TTS 12 Hz codec
     "M5TTSForGeneration": (
         "m5_tts",
         "modeling_m5_tts",

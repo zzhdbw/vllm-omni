@@ -13,7 +13,7 @@ the custom-voice cases, so one bundle still exercises the pipeline.
 
 The reference clip is the vendored ``tests/assets/qwen3_tts/clone_2.wav``
 inlined as a data URL: no external fetch, and no dependence on the CI host's
-network egress.
+network egress. ``REF_TEXT`` is that clip's transcript, which cloning requires.
 """
 
 from __future__ import annotations
@@ -34,10 +34,8 @@ pytestmark = [
     pytest.mark.tts,
 ]
 
-MODEL = os.environ.get("M5_TTS_MODEL", "ASLP-lab/M5-TTS-50M-CustomVoice")
+MODEL = os.environ.get("M5_TTS_MODEL")
 
-#: Transcript of the vendored clip. M5 has no embedding-only clone path, so the
-#: exact transcript is part of the request contract.
 REF_TEXT = "Okay. Yeah. I resent you. I love you. I respect you. But you know what? You blew it! And thanks to you."
 
 tts_server_params = [
@@ -50,6 +48,16 @@ tts_server_params = [
         id="m5_tts",
     )
 ]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def require_converted_bundle() -> None:
+    if not MODEL:
+        pytest.fail(
+            "M5_TTS_MODEL must point to a converted M5-TTS bundle; run "
+            "`python tools/convert_m5_tts_checkpoint.py --src <hub id> --dst <dir>` first",
+            pytrace=False,
+        )
 
 
 def _is_custom_voice_bundle() -> bool:
@@ -160,4 +168,71 @@ def test_voice_clone_without_ref_text_is_rejected(omni_server, online_client, re
         {"json": request_config, "timeout": 120},
         err_code=400,
         err_message="requires 'ref_text'",
+    )
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_seed_is_reproducible(omni_server, online_client) -> None:
+    """Two identical seeded requests must return byte-identical audio.
+
+    Request ``seed`` used to be dropped on the floor: the model only read
+    ``additional_information``, so this pair produced different WAVs.
+    """
+    if not _is_custom_voice_bundle():
+        pytest.skip("custom-voice case needs the CustomVoice checkpoint; set M5_TTS_MODEL")
+
+    request_config = {
+        "model": omni_server.model,
+        "input": "Seed reproducibility test.",
+        "voice": "1",
+        "language": "English",
+        "response_format": "wav",
+        "temperature": 0.9,
+        "seed": 1234,
+    }
+    first = online_client.send_audio_speech_request(request_config)[0]
+    second = online_client.send_audio_speech_request(request_config)[0]
+    assert first.audio_bytes, "first request returned no audio"
+    assert first.audio_bytes == second.audio_bytes
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_temperature_zero_is_rejected(omni_server, online_client) -> None:
+    """``temperature=0`` is admitted by the schema but M5 divides by temperature."""
+    online_client.send_audio_speech_http_request(
+        {
+            "json": {
+                "model": omni_server.model,
+                "input": "invalid temperature",
+                "response_format": "wav",
+                "temperature": 0.0,
+            },
+            "timeout": 60,
+        },
+        err_code=400,
+        err_message="temperature",
+    )
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_unsupported_sampling_override_is_rejected(omni_server, online_client) -> None:
+    """Silently ignoring a sampling override is worse than refusing it."""
+    online_client.send_audio_speech_http_request(
+        {
+            "json": {
+                "model": omni_server.model,
+                "input": "unsupported sampling override",
+                "response_format": "wav",
+                "repetition_penalty": 1.2,
+            },
+            "timeout": 60,
+        },
+        err_code=400,
+        err_message="repetition_penalty",
     )
