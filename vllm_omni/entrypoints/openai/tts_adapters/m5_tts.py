@@ -80,12 +80,12 @@ class M5TTSAdapter(ARTTSAdapter):
             voice = str(request.voice).strip()
             tts_params["speaker"] = [int(voice) if voice.isdigit() else voice]
 
-        # M5 conditions on accent/caption markers that the OpenAI schema has no
-        # field for; accept them through extra_body rather than dropping them.
-        extra = getattr(request, "model_extra", None) or {}
-        for key in ("accent", "caption"):
-            if extra.get(key) is not None:
-                tts_params[key] = [extra[key]]
+        # NOTE: M5 also conditions on accent/caption markers, but the speech
+        # request schema has no field for them and sets ``extra="ignore"``, so
+        # unknown JSON keys are dropped before an adapter ever sees them (the
+        # diffusion-only ``extra_body_params`` mechanism does not cover AR TTS).
+        # They stay reachable through the offline API's ``additional_information``
+        # and the example scripts; wiring them into HTTP needs a schema field.
 
         if request.ref_audio is not None:
             wav_list, sample_rate, _cache_key = await server._resolve_ref_audio(request.ref_audio)
