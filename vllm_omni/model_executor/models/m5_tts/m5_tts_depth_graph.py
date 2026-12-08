@@ -40,6 +40,8 @@ import torch
 _TEMPERATURE_FLOOR = 1e-5
 _WARMUP_ITERATIONS = 3
 
+_MAX_CACHED_TOP_K = 2
+
 
 def _gumbel_noise(shape: tuple[int, ...], generator: torch.Generator | None, device: torch.device) -> torch.Tensor:
     """``-log(-log(U))`` on ``(0, 1]`` -- the Gumbel(0, 1) trick."""
@@ -72,6 +74,7 @@ class M5DepthGraphRunner:
         self.num_steps = int(num_steps)
         self.num_graphs = max(0, self.num_steps - 1)
         self._graphs: dict[int, list[torch.cuda.CUDAGraph]] = {}
+        self._graph_order: list[int] = []
 
         weight = network.decoder.norm.weight
         self.device = weight.device
@@ -142,10 +145,25 @@ class M5DepthGraphRunner:
         return graphs
 
     def ensure_captured(self, top_k: int) -> list[torch.cuda.CUDAGraph]:
+        """Return the graphs for ``top_k``, capturing them on first use.
+
+        The cache is bounded because ``top_k`` is client-controlled: an unbounded
+        map would let a caller grow GPU memory by sweeping distinct values. The
+        least recently used set is dropped (and freed) beyond
+        ``_MAX_CACHED_TOP_K``; dropping a graph is safe because replay is serial.
+        """
         graphs = self._graphs.get(top_k)
-        if graphs is None:
-            graphs = self._capture(top_k)
-            self._graphs[top_k] = graphs
+        if graphs is not None:
+            self._graph_order.remove(top_k)
+            self._graph_order.append(top_k)
+            return graphs
+
+        graphs = self._capture(top_k)
+        self._graphs[top_k] = graphs
+        self._graph_order.append(top_k)
+        while len(self._graph_order) > _MAX_CACHED_TOP_K:
+            evicted = self._graph_order.pop(0)
+            self._graphs.pop(evicted, None)
         return graphs
 
     @torch.inference_mode()

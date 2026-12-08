@@ -43,6 +43,18 @@ class M5TTSAdapter(ARTTSAdapter):
     max_new_tokens_max = 1200
     supported_sampling_keys = frozenset({"temperature", "top_k"})
 
+    @staticmethod
+    def max_top_k() -> int:
+        """Largest admissible ``top_k``: the audio vocabulary size.
+
+        ``top_k`` beyond the vocabulary cannot select anything and used to reach
+        the model's sampler, where it raised after the request had already been
+        admitted; it is rejected at admission instead.
+        """
+        from vllm_omni.model_executor.models.m5_tts.configuration_m5_tts import AUDIO_VOCAB_SIZE
+
+        return int(AUDIO_VOCAB_SIZE)
+
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         server = self.ctx.server
         err = server._apply_uploaded_speaker(request)
@@ -67,8 +79,9 @@ class M5TTSAdapter(ARTTSAdapter):
                 top_k = int(extra["top_k"])
             except (TypeError, ValueError):
                 return "extra_params.top_k must be an integer"
-            if top_k < 1:
-                return "extra_params.top_k must be >= 1"
+            max_top_k = self.max_top_k()
+            if not 1 <= top_k <= max_top_k:
+                return f"extra_params.top_k must be in [1, {max_top_k}], got {top_k}"
 
         if request.ref_audio is not None:
             fmt_err = server._validate_ref_audio_format(request.ref_audio)

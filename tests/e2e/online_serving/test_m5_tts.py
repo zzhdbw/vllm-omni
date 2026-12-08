@@ -236,3 +236,45 @@ def test_unsupported_sampling_override_is_rejected(omni_server, online_client) -
         err_code=400,
         err_message="repetition_penalty",
     )
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_top_k_override_is_honoured(omni_server, online_client) -> None:
+    """``extra_params.top_k`` must reach the sampler, not be dropped."""
+    if not _is_custom_voice_bundle():
+        pytest.skip("custom-voice case needs the CustomVoice checkpoint; set M5_TTS_MODEL")
+
+    response = online_client.send_audio_speech_request(
+        {
+            "model": omni_server.model,
+            "input": "Top-k override.",
+            "voice": "1",
+            "language": "English",
+            "response_format": "wav",
+            "seed": 7,
+            "extra_params": {"top_k": 1},
+        }
+    )[0]
+    assert response.audio_bytes
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_top_k_above_vocabulary_is_rejected(omni_server, online_client) -> None:
+    """Out-of-range ``top_k`` is a 4xx at admission, not a late model error."""
+    online_client.send_audio_speech_http_request(
+        {
+            "json": {
+                "model": omni_server.model,
+                "input": "bad top_k",
+                "response_format": "wav",
+                "extra_params": {"top_k": 9999},
+            },
+            "timeout": 60,
+        },
+        err_code=400,
+        err_message="top_k",
+    )

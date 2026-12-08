@@ -1302,7 +1302,7 @@ streams out as frames are produced.
 Like every other cloning model here, it is driven through the shared entry
 points rather than a per-model script. Conversion, deploy config, conditioning
 format and measured performance live in
-[`recipes/ASLP/M5-TTS.md`](../../../recipes/ASLP/M5-TTS.md).
+[`recipes/ASLP/M5-TTS-A800.md`](../../../recipes/ASLP/M5-TTS-A800.md).
 
 ```bash
 # Convert once: upstream config.json carries no model_type.

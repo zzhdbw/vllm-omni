@@ -23,7 +23,7 @@ list of supported architectures across all modalities, see
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | dual-AR | ✓ | ✓ | — | 44.1 kHz |
 | Gepard-1.0 | `nineninesix/gepard-1.0` | single (native AR + NanoCodec) | — (zero-shot; cloning later) | ✓ (online) | zero-shot | 22.05 kHz |
 | GLM-TTS | `zai-org/GLM-TTS` | 2 (AR + DiT) | ✓ (required) | ✓ | — | 24 kHz |
-| M5-TTS | `ASLP-lab/M5-TTS-50M-{CustomVoice,VoiceClone}` | single (AR + Qwen3-TTS 12 Hz codec) | ✓ (required) | ✓ | custom voice (preset speaker id), accent / dialect / caption conditioning | 24 kHz |
+| M5-TTS | `ASLP-lab/M5-TTS-50M-{CustomVoice,VoiceClone}` | single (AR + Qwen3-TTS 12 Hz codec) | ✓ (required) | ✓ | custom voice (preset speaker id); `accent`/`caption` are offline-only and untested | 24 kHz |
 | Ming-omni-tts | `inclusionAI/Ming-omni-tts-0.5B` | 2 (AR + audio VAE) | ✓ | ✓ | style / IP / dialect / TTA / podcast | 44.1 kHz |
 | Ming-flash-omni-TTS | `Jonathan1909/Ming-flash-omni-2.0` | single (talker only) | — (caption-controlled) | — | style / IP / basic captions | 44.1 kHz |
 | MOSS-TTS-Nano | `OpenMOSS-Team/MOSS-TTS-Nano` | single (AR + codec) | ✓ (required) | ✓ | voice_clone, continuation | 48 kHz |
@@ -213,8 +213,8 @@ Download the model snapshot:
 
 ```python
 from huggingface_hub import snapshot_download
-snapshot_download('FunAudioLLM/Fun-CosyVoice3-0.5B-2512',
-                  local_dir='pretrained_models/Fun-CosyVoice3-0.5B')
+
+snapshot_download("FunAudioLLM/Fun-CosyVoice3-0.5B-2512", local_dir="pretrained_models/Fun-CosyVoice3-0.5B")
 ```
 
 If your downloaded checkpoint lacks `config.json`, add it:
@@ -997,7 +997,7 @@ embedding table is counted; the codec is a separate 170M checkpoint.
 This model has no per-model script: run it through the shared offline entry
 points. The full recipe — conversion, deploy config, conditioning format,
 measured performance and known limits — is
-[`recipes/ASLP/M5-TTS.md`](../../../recipes/ASLP/M5-TTS.md).
+[`recipes/ASLP/M5-TTS-A800.md`](../../../recipes/ASLP/M5-TTS-A800.md).
 
 **Convert the checkpoint first.** Upstream `config.json` has only five
 architecture fields and no `model_type`, which `AutoConfig` cannot resolve:
@@ -1041,7 +1041,10 @@ Notes:
   Zero-shot cloning uses `-VoiceClone` plus `ref_audio_array` **and** `ref_text`;
   M5 has no embedding-only clone path.
 - `lang` / `accent` / `caption` fill M5's conditioning markers
-  (`<|lang_begin|>`, `<|accent_begin|>`, `<|caption_begin|>`). They travel
+  (`<|lang_begin|>`, `<|accent_begin|>`, `<|caption_begin|>`). Only `lang` is
+  reachable over HTTP and covered by tests; `accent` and `caption` have no
+  request-schema field and are **not validated** — treat them as offline-only
+  experiments. They travel
   through `additional_information`, so they work here and through `Omni` — but
   not yet over `/v1/audio/speech`, whose request schema has no such fields.
   Omitting one is not the same as a neutral value: it leaves the span empty.

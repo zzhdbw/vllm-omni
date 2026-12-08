@@ -19,9 +19,10 @@ models:
 
   ResembleAI/chatterbox: *chatterbox
 
-  # M5-TTS: convert the bundle first so config.json carries model_type=m5_tts
-  # (python tools/convert_m5_tts_checkpoint.py), then point the benchmark at
-  # the converted directory instead of the hub id.
+  # M5-TTS: the key below is what --model must match. Convert the bundle first
+  # (python tools/convert_m5_tts_checkpoint.py) so config.json carries
+  # model_type=m5_tts, then pass the converted directory through
+  # --served-model-name; the server answers to that path.
   ASLP-lab/M5-TTS-50M-CustomVoice:
     supported_tasks: [default_voice]
     backend: openai-audio-speech

@@ -1,0 +1,393 @@
+# M5-TTS for speech synthesis — A800
+
+## Summary
+
+- Vendor: ASLP-lab
+- Model: `ASLP-lab/M5-TTS-50M-CustomVoice`, `ASLP-lab/M5-TTS-50M-VoiceClone`
+- Task: multilingual text-to-speech (Chinese, English and Chinese dialects),
+  preset speakers and zero-shot voice cloning
+- Mode: offline engine and online serving through the OpenAI-compatible
+  `/v1/audio/speech` API
+- Hardware: 1x NVIDIA A800-SXM4-80GB
+- Maintainer: vLLM-Omni TTS maintainers
+
+## When to use this recipe
+
+Use this recipe to serve M5-TTS as a low-footprint TTS endpoint. The model is a
+single-stage autoregressive LM (30.4M-parameter temporal backbone plus a
+19.0M-parameter local depth decoder) that drives a separate 170.6M speech codec,
+so it fits in ~1.6 GiB of GPU memory and produces 24 kHz mono audio one 80 ms
+frame at a time. Pick it when you want real-time synthesis on a small slice of a
+shared GPU and need both preset voices and reference-audio cloning behind one
+API. For higher-throughput batch synthesis, prefer a model with a batched
+talker/code2wav split; M5-TTS replays one shared CUDA-graph runner per request.
+
+## Supported model contract
+
+| Item | Value |
+| --- | --- |
+| Tasks | `default_voice` (preset speaker id), `voice_clone` (`ref_audio` + `ref_text`) |
+| Entry points | `vllm serve <bundle> --omni`, `Omni(...)` offline, `/v1/audio/speech` |
+| Input text | required, non-empty; wrapped in four conditioning marker pairs by the model |
+| Language | `Chinese`, `English`; dialect accents exist upstream but are offline-only (see Notes) |
+| Reference audio | optional; required for cloning, together with its exact transcript |
+| Reference audio rate | any rate the codec wrapper accepts; resampled to 24 kHz internally |
+| Output | WAV / PCM s16le, 24 kHz mono |
+| Frame rate | 12.5 Hz (80 ms); `max_new_frames: 500` is ~40 s |
+| Sampling | temperature `0.9`, top-k `10` (upstream `inference.py` defaults) |
+| Deploy profile | `vllm_omni/deploy/m5_tts.yaml` (auto-loads for `m5_tts`) |
+
+The bundle must be converted before serving; upstream `config.json` has no
+`model_type`, so `AutoConfig` cannot resolve it. See
+[Checkpoint conversion](#checkpoint-conversion-required).
+
+## References
+
+- Upstream repository: <https://github.com/ASLP-lab/M5-TTS>
+- Upstream inference entry points: `inference.py`, `infer_speaker.py`,
+  `infer_clone.py`
+- Speech codec: `ASLP-lab/M5-TTS-Audio-Tokenizer` (declares
+  `model_type = "qwen3_tts_tokenizer_12hz"`, so vLLM-Omni reuses the existing
+  Qwen3-TTS 12 Hz implementation)
+- Shared TTS examples: `examples/offline_inference/text_to_speech/README.md`,
+  `examples/online_serving/text_to_speech/README.md`
+- Shared streaming UI: `apps/tts_streaming_player/gradio_demo.py`
+
+## Hardware
+
+- Accelerator: NVIDIA A800-SXM4-80GB
+- Devices: 1
+- Interconnect: not used (single device)
+- Host memory: 1.9 GiB RSS measured
+- Qualification scope: single-GPU serving; AMD GPU, Ascend NPU and Intel GPU are
+  **not validated** for this model (see [Not validated](#not-validated))
+
+## Software environment
+
+- OS: Ubuntu 24.04 (container base `vllm/vllm-openai:v0.34.0`)
+- Python: 3.12
+- Driver / runtime: CUDA 13.0 runtime from the image (torch `2.14.0+cu130`)
+- vLLM: 0.34.0
+- vLLM-Omni: branch under test, see the PR for the exact commit
+- transformers: 5.22.2
+
+## Command
+
+```bash
+# 1. Convert the bundle once (upstream config.json has no model_type)
+python tools/convert_m5_tts_checkpoint.py \
+    --src ASLP-lab/M5-TTS-50M-CustomVoice --dst ./M5-TTS-50M-CustomVoice
+
+# 2. Serve; the deploy YAML auto-loads for model_type m5_tts
+vllm serve ./M5-TTS-50M-CustomVoice --omni --served-model-name m5_tts --port 8091
+```
+
+Preset voice:
+
+```bash
+curl -X POST http://localhost:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m5_tts","input":"你好，这是 M5-TTS。","voice":"1","language":"Chinese","response_format":"wav"}' \
+  -o out.wav
+```
+
+Voice cloning (`ref_audio` **and** `ref_text` are both required — M5 has no
+embedding-only clone path):
+
+```bash
+curl -X POST http://localhost:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m5_tts","input":"This is a cloned voice.","language":"English",
+       "ref_text":"exact transcript of the reference clip",
+       "ref_audio":"data:audio/wav;base64,<...>","response_format":"wav"}' \
+  -o clone.wav
+```
+
+Offline, straight through the engine:
+
+```python
+from vllm import SamplingParams
+from vllm_omni import Omni
+
+omni = Omni(model="./M5-TTS-50M-CustomVoice")
+request = {
+    "prompt": "<|begin_of_text|>",
+    "additional_information": {
+        "text": ["你好，这是 M5-TTS 的语音合成示例。"],
+        "speaker": [1],
+        "lang": ["Chinese"],
+        "max_new_frames": [500],
+    },
+}
+for output in omni.generate(request, SamplingParams(temperature=0.9, top_k=10, max_tokens=2048, seed=42)):
+    audio = output.outputs[0].multimodal_output["audio"]
+```
+
+Benchmark through the shared CLI. `--model` must be the key registered in
+`benchmarks/tts/model_configs.yaml`; `--served-model-name` is what the server
+actually answers to. `--dataset-path` (or `--seed-tts-root`) is mandatory for
+`default_voice` and `voice_clone`; point it at a seed-tts-format directory:
+
+```bash
+python benchmarks/tts/bench_tts.py \
+    --model ASLP-lab/M5-TTS-50M-CustomVoice \
+    --served-model-name ./M5-TTS-50M-CustomVoice \
+    --task default_voice --locale zh \
+    --dataset-path /path/to/seed-tts-text \
+    --num-prompts 3 --num-warmups 1 --concurrency 1
+```
+
+## Verification
+
+Run end-to-end in the image listed above on one A800-80GB. Counts are from the
+revision under review; re-run them rather than trusting the numbers.
+
+```bash
+export M5_TTS_LM_REPO=/path/to/M5-TTS-50M-CustomVoice
+pytest tests/model_executor/models/m5_tts/ -q
+pytest tests/examples/test_tts_streaming_player_ref_text.py -q
+export M5_TTS_MODEL=/path/to/M5-TTS-50M-CustomVoice
+pytest tests/e2e/offline_inference/test_m5_tts.py -q --run-level advanced_model
+pytest tests/e2e/online_serving/test_m5_tts.py -m "advanced_model and cuda" -q
+```
+
+| Check | Result |
+| --- | --- |
+| `tests/model_executor/models/m5_tts/` (L1 + parity + streaming + CUDA graph) | **44 passed** |
+| `tests/examples/test_tts_streaming_player_ref_text.py` | **3 passed** |
+| offline e2e, CustomVoice | 2 passed, 1 skipped |
+| offline e2e, VoiceClone | 1 passed, 2 skipped |
+| online e2e, CustomVoice | 7 passed, 2 skipped |
+| online e2e, VoiceClone | 5 passed, 4 skipped |
+| LLaMA stacks vs `transformers.LlamaModel` (released weights) | bit-exact, max abs err 0.0 |
+| Frame embedding vs upstream `CSM._embed_tokens` | bit-exact |
+| Codec encode→decode roundtrip | 193,920 samples @ 24 kHz, envelope correlation 0.897 |
+| Same-seed online requests | byte-identical WAV |
+| Whisper-small WER vs the synthesis text (4 canonical pairs) | 0.00 en / 0.00 zh, both sides |
+| `temperature: 0` / unsupported sampling override / `top_k` out of range | 400 with an actionable message |
+
+Cross-implementation check against the **upstream** implementation
+(`infer_speaker.py --attention sdpa`, same preset speaker, same text, same
+top-k/temperature) — see the PR's evidence packet for the paired WAVs and the
+comparison script:
+
+| Case | Duration (upstream → ours) | log-mel cosine | log-mel corr |
+| --- | --- | ---: | ---: |
+| greedy English (`top_k: 1`) | 4.30 s → 3.98 s | 0.958 | 0.735 |
+| greedy Chinese (`top_k: 1`) | 6.46 s → 6.22 s | 0.957 | 0.736 |
+| sampled English (`top_k: 10`, seed 42) | 4.38 s → 3.66 s | 0.920 | 0.428 |
+| sampled Chinese (`top_k: 10`, seed 42) | 6.06 s → 5.26 s | 0.906 | 0.462 |
+
+Greedy decode is deterministic on both sides, so the near-identical spectral
+envelope is a direct correctness signal. The sampled rows differ because the two
+implementations draw from different RNG streams; they are included to show the
+output distribution stays in the same acoustic range, not as an equivalence
+claim.
+
+## Notes
+
+- Memory usage: ~1.6 GiB GPU, ~1.9 GiB RSS at `gpu_memory_utilization: 0.2`.
+- Key flags:
+    - `enforce_eager: true` is stage-level. The model drives its own generator
+    loop instead of vLLM's paged decode path; the hot part of that loop (the
+    15-step depth decoder) is captured as CUDA graphs inside the model.
+    - `trust_remote_code: false` — `m5_tts` resolves through vLLM-Omni's
+    registered `AutoConfig`.
+    - `max_num_seqs: 4` allows request interleaving. The stage worker still
+    replays the single shared depth-graph runner serially, so it does not make
+    graph replay parallel.
+    - `M5_TTS_DISABLE_CUDA_GRAPH=1` (or `use_cuda_graph: false`) forces the eager
+    path; capture failure also falls back with a warning.
+- Known limitations:
+    - The backbone step still runs eagerly; only the depth decoder is captured.
+    - Batching is per request, not across requests.
+    - ONNX export is upstream-only; vLLM-Omni serves the PyTorch path.
+    - `top_k` is baked into each captured graph. The graph cache keeps at most two
+    distinct `top_k` values and evicts the least recently used, so a client
+    sweeping `top_k` cannot grow GPU memory without bound.
+
+## Not validated
+
+- AMD GPU, Ascend NPU and Intel GPU: no run, no claim.
+- Speaker-similarity (SIM), WER and MOS: **not measured**. Duration, level and
+  spectral-envelope comparisons against upstream are reported above, but they
+  are not a perceptual quality claim.
+- Text normalization: upstream uses WeTextProcessing/pynini; this integration
+  feeds text through the same conditioning format but the TN dependency is not
+  installed or exercised in the tested image.
+- `accent` / dialect and `caption` conditioning: reachable only through the
+  offline `additional_information` path. There is no request-schema field, and
+  no test covers `accent=yue`, so treat them as unsupported over HTTP.
+- Real abort/cancel against a live engine: only generator cleanup is unit
+  tested.
+- Multi-request crosstalk: three requests were exercised at
+  `max_concurrency: 4`, but no per-request trace was retained, so no
+  crosstalk-free claim is made.
+
+## Supported features
+
+| Feature | Status | Guide |
+| --- | --- | --- |
+| Preset speaker synthesis | Supported | this recipe |
+| Zero-shot voice cloning (`ref_audio` + `ref_text`) | Supported | this recipe |
+| Streaming PCM output | Supported | [TTS online serving](../../examples/online_serving/text_to_speech/README.md) |
+| Request-level `temperature` / `top_k` / `seed` | Supported | this recipe, `Sampling` |
+| `ref_audio` without `ref_text` | Rejected with 400 | this recipe |
+| `accent` / dialect, `caption` | Offline-only, untested | [Not validated](#not-validated) |
+| `top_p`, `repetition_penalty` | Rejected with 400 | this recipe |
+
+## What "50M" counts
+
+M5-TTS is quoted as a 50M-parameter model. That number covers **only the two
+Transformer stacks**:
+
+| Component | Parameters |
+| --- | ---: |
+| Temporal backbone (8 layers, hidden 512, 8 heads / 2 KV heads) | 30.42 M |
+| Local MTP depth decoder (5 layers, same width) | 19.01 M |
+| **Advertised "50M LM"** | **49.43 M** |
+| Text embedding table (129,992 × 512, Llama-3 BPE + 8 control markers) | 66.56 M |
+| Audio embeddings (2051 × 16 × 512) | 16.80 M |
+| Audio/depth output heads | 16.80 M |
+| **Released `model.safetensors`** | **149.85 M** |
+| Speech codec (`ASLP-lab/M5-TTS-Audio-Tokenizer`) | 170.56 M |
+| **Full system** | **320.41 M** |
+
+Budget for the 150M checkpoint plus the 170M codec, not 50M. In BF16 that is
+~286 MB of LM weights and ~325 MB of codec weights.
+
+## Checkpoint conversion (required)
+
+Upstream `config.json` carries only five architecture fields and no
+`model_type`, which `AutoConfig` cannot resolve. Convert once per checkpoint:
+
+```bash
+python tools/convert_m5_tts_checkpoint.py \
+    --src ASLP-lab/M5-TTS-50M-CustomVoice --dst ./M5-TTS-50M-CustomVoice
+python tools/convert_m5_tts_checkpoint.py \
+    --src ASLP-lab/M5-TTS-50M-VoiceClone --dst ./M5-TTS-50M-VoiceClone
+```
+
+The converter adds `model_type: "m5_tts"`, pins the geometry and vocabulary,
+and flattens `tokenizer/` into the bundle root so the AR stage (which owns
+tokenization) finds it.
+
+## Conditioning
+
+M5 does not read a bare sentence. Every prompt is wrapped in four marker pairs,
+and the eight markers occupy the final eight vocabulary ids:
+
+```text
+<|caption_begin|>..<|caption_end|><|accent_begin|>..<|accent_end|>
+<|speaker_start|>..<|speaker_end|><|lang_begin|>..<|lang_end|>{text}
+```
+
+- `language` maps to `lang`. An omitted condition is **not** a neutral value: it
+  leaves the span empty, and getting the format wrong produces the wrong accent
+  or a garbled voice instead of an error.
+
+## Sampling
+
+Upstream defaults (`inference.py`): temperature `0.9`, top-k `10`. Codebook 0
+suppresses id 0 (end-of-speech) for the first 6 frames so a hesitant opening
+cannot truncate the utterance. End-of-speech is the **whole frame** being zero,
+matching upstream's `if torch.all(sample == 0): break`. Frames are 80 ms
+(12.5 Hz); `max_new_frames: 500` is ~40 s, matching upstream's
+`max_audio_length_ms=40000`.
+
+Request-level overrides are honoured: `temperature` and `seed` travel on
+`SamplingParams`, `extra_params.top_k` on `SamplingParams.extra_args`, and the
+model resolves `additional_information` > `extra_args` > `SamplingParams`
+fields > checkpoint default. Overrides M5 cannot honour (`top_p`,
+`repetition_penalty`, `top_k` outside the audio vocabulary, `temperature <= 0`)
+are rejected with 400 rather than dropped.
+
+## Measured performance
+
+Same image, same GPU, same converted checkpoint, same seed-tts-format prompt
+set (3 Chinese prompts), 3 repetitions per mode, `benchmarks/tts/bench_tts.py
+--task default_voice --locale zh --num-prompts 3 --num-warmups 1
+--concurrency 1`. Eager and CUDA graph are selected with
+`M5_TTS_DISABLE_CUDA_GRAPH=1` and the default deploy config respectively; both
+were measured back to back on an otherwise idle A800-80GB.
+
+| Metric | eager (n=3) | CUDA graph (n=3) | ratio |
+| --- | ---: | ---: | ---: |
+| `mean_audio_rtf` (mean, min-max) | 0.835 (0.776-0.897) | **0.250 (0.240-0.265)** | 3.34x faster |
+| `mean_audio_ttfp_ms` | 511 (484-558) | **163 (150-177)** | 3.13x lower |
+| `audio_throughput` (x realtime) | 1.20 (1.12-1.28) | **4.00 (3.73-4.17)** | 3.33x |
+| `mean_e2el_ms` | 4607 (4303-4915) | **1123 (1076-1203)** | 4.10x lower |
+| Process start to `/health` 200 | 54.2 s (50.1-60.4) | 55.9 s (54.2-58.4) | graph capture adds ~0.8 s |
+| GPU memory in use while serving | 1791 MiB | 1910 MiB | +119 MiB for the graphs |
+
+At concurrency 1 the graph path synthesises ~4x faster than real time with
+~163 ms to first audio; the eager path is still faster than real time (RTF 0.84)
+but its per-frame Python dispatch dominates.
+
+Two caveats worth knowing before quoting these:
+
+- Concurrency does **not** raise aggregate throughput here. A request's AR loop
+  runs serially in the stage worker against one shared depth-graph runner, and
+  the GPU is already far from saturated at batch 1. A `max_concurrency: 4` sweep
+  with 3 prompts completed all 3 requests, but no per-request trace was retained,
+  so this recipe makes no crosstalk or batching claim.
+- These are GPU numbers. Upstream reports ~0.65 RTF for four-core **CPU**
+  streaming; the two are not comparable and this integration does not target the
+  CPU path.
+
+## CUDA graph acceleration
+
+The depth decoder runs 15 x 5 layer-steps per 80 ms frame at sequence length 1,
+where Python dispatch dominates. `M5DepthGraphRunner` captures the loop into one
+graph per codebook position and replays them per frame
+(`m5_tts_depth_graph.py`).
+
+Design points worth knowing before touching it:
+
+- Graph 0 consumes the upstream *two-position* prefix `[h_t, embed(c0)]`. An
+  earlier revision split it into two single-position calls; that is
+  mathematically equivalent but a different floating-point order, which flipped
+  near-tie samples. Keeping the two-position form makes the KV cache
+  bit-identical to the eager path (see
+  `tests/model_executor/models/m5_tts/test_m5_tts_depth_graph.py`).
+- Sampling inside a graph is Gumbel-max over a noise buffer refreshed once per
+  frame; `torch.multinomial` reads RNG state and cannot be captured.
+- Top-k is baked into a graph, so graphs are captured lazily per distinct
+  `top_k` (~0.8 s for the full set) and the cache is bounded to two entries with
+  LRU eviction. Temperature is a tensor and can vary freely.
+
+## Bugs this integration had to fix (for future maintainers)
+
+These all produced plausible-looking output before being caught, which is why
+the tests assert on exact numbers rather than shapes:
+
+1. **KV cache shared across layers.** A single `M5KVCache` per stack fed every
+   layer; audio was coherent-looking garbage. Now one cache per layer.
+2. **`get_text_config()` picked up a frozen dataclass.** A config property named
+   `backbone` returning the frozen `M5StackSpec` made vLLM write `rope_theta`
+   onto it, aborting engine startup with
+   `FrozenInstanceError: cannot assign to field 'rope_theta'`. Renamed to
+   `backbone_spec` / `decoder_spec` and `get_text_config()` now returns `self`.
+3. **RoPE cos/sin were float32.** Multiplying bf16 activations by float32
+   cos/sin promoted the query to float32 while the KV cache stayed bf16, so
+   SDPA failed with a dtype mismatch on GPU. Cos/sin are now cast to the weight
+   dtype.
+4. **Codec encoder keys did not match.** The checkpoint names the conv encoder
+   `encoder.encoder.layers.*`; `transformers`' `MimiModel` nests it as
+   `encoder.encoder.encoder_seanet.layers.*`. 125 of 496 tensors loaded as
+   freshly-initialised weights -- decoding still worked, so only voice cloning
+   broke. `load_codec()` now re-keys them and raises if anything under
+   `encoder.` is still uninitialised.
+5. **Raw reference audio was encoded instead of preprocessed.** Upstream
+   `prepare_prompt` mixes to mono, resamples, peak-normalises, cuts at >=150 ms
+   gaps and pads each segment by 50 ms. Skipping it fed the codec a reference
+   from a different distribution than training.
+6. **Sampling overrides were silently dropped.** The model read only
+   `additional_information`, so request `temperature`, `top_k` and `seed` never
+   reached the sampler; two `seed=42` requests returned different audio.
+7. **Cancelled requests leaked their generator.** `global_request_id` arrives
+   list-wrapped, so state was keyed `"['speech-abc']"` while cleanup popped
+   `"speech-abc"`. State is now keyed by the scalar `req_id`.
+8. **Adapter dropped its parameters.** `tts_params` is not what the model reads;
+   the adapter must also set `prompt["additional_information"]`, otherwise the
+   stage sees empty text and returns silence (silent failure, HTTP 200).

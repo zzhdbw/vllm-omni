@@ -264,6 +264,69 @@ def test_sample_top_k_restricts_support():
     assert seen <= {97, 98, 99}
 
 
+def test_adapter_rejects_top_k_outside_the_audio_vocabulary():
+    """``top_k`` is client-controlled, so both ends are checked at admission.
+
+    Only the lower bound used to be validated: ``top_k=2052`` was accepted by the
+    adapter and then raised inside the sampler after the request had been
+    admitted, and every distinct value also used to add a permanent CUDA graph
+    to the cache.
+    """
+    from unittest.mock import MagicMock
+
+    from vllm_omni.entrypoints.openai.tts_adapters.m5_tts import M5TTSAdapter
+
+    adapter = M5TTSAdapter.__new__(M5TTSAdapter)
+    adapter.ctx = MagicMock()
+    adapter.ctx.server._apply_uploaded_speaker.return_value = None
+    max_top_k = adapter.max_top_k()
+
+    class _Req:
+        """Minimal request stub: any unset field reads as ``None``."""
+
+        input = "x"
+
+        def __init__(self, top_k):
+            self.extra_params = {"top_k": top_k}
+
+        def __getattr__(self, name):
+            return None
+
+    assert max_top_k == 2051
+    assert adapter.validate(_Req(1)) is None
+    assert adapter.validate(_Req(max_top_k)) is None
+    for bad in (0, -3, max_top_k + 1, 9999):
+        err = adapter.validate(_Req(bad))
+        assert err is not None and "top_k" in err
+
+
+def test_graph_cache_is_bounded(monkeypatch):
+    """Distinct ``top_k`` values must not accumulate graphs forever."""
+    from vllm_omni.model_executor.models.m5_tts import m5_tts_depth_graph
+
+    class _FakeRunner(m5_tts_depth_graph.M5DepthGraphRunner):
+        def __init__(self):
+            self._graphs = {}
+            self._graph_order = []
+            self.captures = []
+
+        def _capture(self, top_k):
+            self.captures.append(top_k)
+            return [f"graph-{top_k}"]
+
+    runner = _FakeRunner()
+    limit = m5_tts_depth_graph._MAX_CACHED_TOP_K
+    for top_k in range(1, limit + 4):
+        runner.ensure_captured(top_k)
+
+    assert len(runner._graphs) == limit
+    assert len(runner._graph_order) == limit
+    assert set(runner._graphs) == {limit + 2, limit + 3}
+
+    runner.ensure_captured(1)
+    assert runner._graph_order[-1] == 1
+
+
 def test_request_key_unwraps_list_wrapped_ids():
     """State must key off the scalar id the engine uses for ``on_requests_finished``.
 
