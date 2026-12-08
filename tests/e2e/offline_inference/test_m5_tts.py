@@ -38,8 +38,9 @@ pytestmark = [
 
 SAMPLE_RATE = 24000
 REF_AUDIO = Path(__file__).resolve().parents[2] / "assets" / "qwen3_tts" / "clone_2.wav"
-# Transcript of tests/assets/qwen3_tts/clone_2.wav (same asset the Qwen3-TTS
-# e2e tests use); M5 needs the exact transcript, not a placeholder.
+#: Transcript of ``tests/assets/qwen3_tts/clone_2.wav`` -- the same vendored clip
+#: the Qwen3-TTS e2e tests use. M5 has no embedding-only clone path, so the exact
+#: transcript is part of the request contract and a placeholder will not do.
 REF_TEXT = "Okay. Yeah. I resent you. I love you. I respect you. But you know what? You blew it! And thanks to you."
 
 DEFAULT_SAMPLING = SamplingParams(

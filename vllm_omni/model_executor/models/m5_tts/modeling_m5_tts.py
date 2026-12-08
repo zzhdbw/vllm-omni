@@ -209,22 +209,23 @@ def load_codec(codec_path: str, device: torch.device):
     vllm), which is a heavy dependency for exercising the AR loop.
 
     Float32 is deliberate -- autocasting the Snake activations / weight-normed
-    convs audibly degrades the waveform.
+    convs audibly degrades the waveform. A ``TypeError`` from the first call
+    means a pre-5 transformers, whose kwarg was spelled ``torch_dtype``.
+
+    ``codec.device`` is reassigned because the wrapper moves request tensors to
+    that attribute, not to ``model.device``; leaving it at the load-time default
+    raises a device mismatch on the first encode or decode.
     """
     from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_tokenizer import Qwen3TTSTokenizer
 
     try:
         codec = Qwen3TTSTokenizer.from_pretrained(codec_path, dtype=torch.float32)
     except TypeError:
-        # transformers < 5 spelled the kwarg ``torch_dtype``.
         codec = Qwen3TTSTokenizer.from_pretrained(codec_path, torch_dtype=torch.float32)
     repaired = _repair_codec_encoder(codec, codec_path)
     if repaired:
         logger.info("M5-TTS: re-keyed %d codec encoder tensors", repaired)
     codec.model.to(device=device).eval()
-    # The wrapper holds its own ``device`` and moves inputs to it; leaving this
-    # at the load-time default (CPU) while the weights are on GPU raises a
-    # device mismatch on the first encode/decode.
     codec.device = device
     for param in codec.model.parameters():
         param.requires_grad_(False)
@@ -254,7 +255,13 @@ class _M5StreamState:
 
 
 class M5TTSForGeneration(nn.Module):
-    """Stage-0 model: text -> 16-codebook frames -> 24 kHz waveform."""
+    """Stage-0 model: text -> 16-codebook frames -> 24 kHz waveform.
+
+    The depth-decoder loop is replayed from captured CUDA graphs when the
+    device supports it, which removes most of the per-frame Python dispatch.
+    Capture is best-effort: a failure logs a warning and keeps the eager path
+    rather than failing the deployment.
+    """
 
     requires_raw_input_tokens = True
     have_multimodal_outputs = True
@@ -292,10 +299,6 @@ class M5TTSForGeneration(nn.Module):
         logger.info("Loading M5-TTS speech codec from %s (float32)", codec_path)
         self.codec = load_codec(codec_path, device)
         self._sample_rate = int(self.config.sample_rate)
-
-        # Replaying the depth loop from captured graphs removes most of the
-        # per-frame Python dispatch. Capture is best-effort: any failure falls
-        # back to the eager path rather than failing the deployment.
         self._depth_runner = None
         if (
             device.type == "cuda"
@@ -318,23 +321,14 @@ class M5TTSForGeneration(nn.Module):
         self._stream_gens: dict[str, Any] = {}
         self._ar_last_chunk_flags: list[bool] = []
 
-    # ------------------------------------------------------------------
-    # Weight loading (weights already materialised in __init__)
-    # ------------------------------------------------------------------
     def load_weights(self, weights) -> set[str]:
         for _ in weights:
             pass
         return {name for name, _ in self.named_parameters()}
 
-    # ------------------------------------------------------------------
-    # Dummy run support
-    # ------------------------------------------------------------------
     def get_dummy_runtime_additional_information(self, num_reqs: int) -> list[dict]:
         return [{"text": "hello", "_is_dummy": True}] * num_reqs
 
-    # ------------------------------------------------------------------
-    # Prompt construction
-    # ------------------------------------------------------------------
     @staticmethod
     def _unwrap_ref_audio(raw: Any) -> tuple[Any, int]:
         """Normalise the ``(waveform, sample_rate)`` payload.
@@ -359,7 +353,13 @@ class M5TTSForGeneration(nn.Module):
         )
 
     def _reference_codes(self, info: dict) -> torch.Tensor | None:
-        """Encode the reference waveform into ``[R, 16]`` codec ids."""
+        """Encode the reference waveform into ``[R, 16]`` codec ids.
+
+        The codec wrapper returns ``[frames, codebooks]`` while upstream's codec
+        path transposes to ``[codebooks, frames]``. Orientation is decided by the
+        codebook dimension: comparing the two sizes is ambiguous for clips
+        shorter than 16 frames and silently produced a transposed prompt.
+        """
         raw = info.get("ref_audio_array")
         if raw is None:
             return None
@@ -376,10 +376,6 @@ class M5TTSForGeneration(nn.Module):
         codes = np.asarray(codes)
         if codes.ndim != 2:
             raise ValueError(f"Unexpected reference code shape {codes.shape}")
-        # The wrapper returns [frames, codebooks]; upstream's codec path
-        # transposes to [codebooks, frames]. Decide by the codebook dimension --
-        # comparing the two sizes is ambiguous for short clips and silently
-        # produced a transposed prompt for any reference under 16 frames.
         n_cb = self.config.audio_num_codebooks
         if codes.shape[1] == n_cb:
             pass
@@ -394,7 +390,8 @@ class M5TTSForGeneration(nn.Module):
         """Return ``(frame_tokens [T, C+1], frame_mask, n_text_frames, ref_codes)``.
 
         Clone mode concatenates ``[text frames][reference audio frames]`` and
-        drops the trailing EOS frame; custom-voice mode is text frames only.
+        drops the trailing EOS frame that upstream appends; custom-voice mode is
+        text frames only.
         This mirrors upstream ``Generator.generate`` exactly -- the text half
         carries ``ref_text + text`` so the LM sees the transcript it must
         continue from.
@@ -440,14 +437,10 @@ class M5TTSForGeneration(nn.Module):
         audio_mask = torch.zeros(n_ref + 1, n_cb + 1, dtype=torch.bool, device=self._device)
         audio_frames[:n_ref, :n_cb] = ref_codes + 1
         audio_mask[:n_ref, :n_cb] = True
-        # Upstream appends a zero "EOS" audio frame then drops the last row.
         frames = torch.cat([frames, audio_frames], dim=0)[:-1]
         mask = torch.cat([mask, audio_mask], dim=0)[:-1]
         return frames, mask, n_text, ref_codes
 
-    # ------------------------------------------------------------------
-    # Codec decode with bounded left context
-    # ------------------------------------------------------------------
     def _decode_codes(self, codes: torch.Tensor) -> torch.Tensor:
         """``[T, 16]`` codec ids -> 1-D float32 waveform."""
         wavs, _sr = self.codec.decode({"audio_codes": [codes]})
@@ -455,7 +448,12 @@ class M5TTSForGeneration(nn.Module):
         return wav
 
     def _drain_audio(self, state: _M5StreamState, *, final: bool, chunk_frames: int, left_ctx: int):
-        """Return newly decoded samples, holding back the trailing 0.1 s."""
+        """Return newly decoded samples, holding back the trailing 0.1 s.
+
+        Each chunk re-decodes a bounded left window so the decoder's causal
+        convs and sliding attention see the same context they would in a full
+        pass, while cost stays linear in the number of frames.
+        """
         available = len(state.code_rows) - state.decoded_frames
         ready = available if final else (available if available >= chunk_frames else 0)
         if ready <= 0:
@@ -463,8 +461,6 @@ class M5TTSForGeneration(nn.Module):
 
         start = state.decoded_frames
         end = start + ready
-        # Re-decode a bounded left window so the decoder's causal convs and
-        # sliding attention see the same context they would in a full pass.
         window_start = max(0, start - left_ctx)
         stacked = torch.stack(state.code_rows[window_start:end], dim=0)
         wav = self._decode_codes(stacked)
@@ -486,10 +482,13 @@ class M5TTSForGeneration(nn.Module):
         state.pending_tail = new
         return None
 
-    # ------------------------------------------------------------------
-    # Streaming generator
-    # ------------------------------------------------------------------
     def _create_stream_gen(self, info: dict[str, Any]):
+        """Yield ``(audio_chunk, is_last)`` deltas for one request.
+
+        Clone mode keeps the reference codes at the head of the codec window so
+        the decoder has timbre context, but starts emission after them: prompt
+        audio primes the codec and is never sent to the client.
+        """
         text = str(_pick(info, "text", "") or "")
         if not text.strip():
             logger.warning("M5-TTS received empty text; yielding silence.")
@@ -540,8 +539,6 @@ class M5TTSForGeneration(nn.Module):
                 rng=rng,
             )
             if ref_codes is not None:
-                # Reference audio primes the codec for timbre continuity but
-                # is never emitted: the first decodable row follows it.
                 state.code_rows = list(ref_codes.unbind(0))
                 state.n_context = len(state.code_rows)
                 state.decoded_frames = state.n_context
@@ -589,9 +586,6 @@ class M5TTSForGeneration(nn.Module):
                 return
             yield torch.zeros((0,), dtype=torch.float32), True
 
-    # ------------------------------------------------------------------
-    # Forward
-    # ------------------------------------------------------------------
     def _make_dummy_hidden(self, input_ids: torch.Tensor | None) -> torch.Tensor:
         hidden = int(self.config.hidden_size)
         n = 1 if input_ids is None else max(1, input_ids.shape[0])
@@ -668,9 +662,6 @@ class M5TTSForGeneration(nn.Module):
                 except Exception:
                     logger.exception("M5-TTS failed to close stream gen for request %s", req_id)
 
-    # ------------------------------------------------------------------
-    # AR runner interface
-    # ------------------------------------------------------------------
     def compute_logits(self, hidden_states, sampling_metadata: Any = None) -> torch.Tensor:
         """Emit per-row EOS/non-EOS logits to control scheduler lifetime."""
         if isinstance(hidden_states, OmniOutput):

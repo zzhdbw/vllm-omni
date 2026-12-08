@@ -115,8 +115,6 @@ def test_depth_graph_reproduces_eager_computation(setup) -> None:
         (i for i, (a, b) in enumerate(zip(eager_codes, graph_codes, strict=True)) if a != b),
         None,
     )
-    # Codebook ``d`` diverging means embed(c_d) only reaches position ``d + 1``,
-    # so positions 0..d were produced from identical inputs.
     checked = len(eager_codes) if first_diff is None else first_diff + 1
     for name, eager_buf, graph_buf in (
         ("K", eager_kv[0], runner.cache.layers[0].k),
@@ -131,7 +129,6 @@ def test_depth_graph_reproduces_eager_computation(setup) -> None:
         )
 
     if first_diff is not None:
-        # A divergence is only acceptable where the eager logits are tied.
         step_logits = eager_logits[first_diff - 1]
         top2 = torch.topk(step_logits, 2).values
         assert float(top2[0] - top2[1]) == 0.0, (

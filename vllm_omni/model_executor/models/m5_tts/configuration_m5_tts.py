@@ -136,25 +136,24 @@ class M5TTSConfig(PretrainedConfig):
         #: Set false (or export M5_TTS_DISABLE_CUDA_GRAPH=1) to force the eager
         #: path, e.g. on backends without CUDA graph support.
         self.use_cuda_graph = bool(use_cuda_graph)
-        # vLLM's runner reads these straight off the HF config for buffer
-        # sizing and the dummy-forward path.
         self.hidden_size = self.backbone_spec.hidden_size
         self.vocab_size = self.text_vocab_size
 
-    # -- geometry helpers -------------------------------------------------
-    # NOTE: these are deliberately *not* named ``backbone``/``decoder``.
-    # ``PreTrainedConfig.get_text_config()`` scans the config for sub-config-like
-    # attributes and will happily return a frozen dataclass it finds there; a
-    # property called ``backbone`` returning ``M5StackSpec`` made vLLM's
-    # ``patch_rope_parameters`` try to write ``rope_theta`` onto that frozen
-    # dataclass and abort engine startup with
-    # ``FrozenInstanceError: cannot assign to field 'rope_theta'``.
     @property
     def backbone_spec(self) -> M5StackSpec:
+        """Geometry of the temporal backbone.
+
+        Deliberately not named ``backbone``: ``PreTrainedConfig.get_text_config()``
+        scans the config for sub-config-like attributes and will return a frozen
+        dataclass it finds there, after which vLLM's ``patch_rope_parameters``
+        tries to write ``rope_theta`` onto that frozen object and engine startup
+        aborts with ``FrozenInstanceError``.
+        """
         return FLAVORS[self.backbone_flavor]
 
     @property
     def decoder_spec(self) -> M5StackSpec:
+        """Geometry of the local MTP depth decoder (see ``backbone_spec``)."""
         return FLAVORS[self.decoder_flavor]
 
     @property

@@ -93,7 +93,11 @@ def test_text_to_audio_001(omni_server, online_client) -> None:
 @pytest.mark.advanced_model
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
 def test_text_to_audio_002_streaming(omni_server, online_client) -> None:
-    """Custom voice over the PCM stream path (delta output, invariant I1)."""
+    """Custom voice over the PCM stream path (delta output, invariant I1).
+
+    ``transcript_pcm_sample_rate`` is the model's real 24 kHz mono int16 rate; the
+    harness needs it to reason about duration and HNR.
+    """
     if not _is_custom_voice_bundle():
         pytest.skip("custom-voice case needs the CustomVoice checkpoint; set M5_TTS_MODEL")
 
@@ -105,7 +109,6 @@ def test_text_to_audio_002_streaming(omni_server, online_client) -> None:
         "response_format": "pcm",
         "voice": "1",
         "language": "Chinese",
-        # 24 kHz mono int16; the harness needs it to reason about duration/HNR.
         "transcript_pcm_sample_rate": 24000,
     }
     online_client.send_audio_speech_request(request_config)
@@ -139,6 +142,9 @@ def test_voice_clone_without_ref_text_is_rejected(omni_server, online_client, re
 
     M5 conditions on the reference *codes*, so a missing transcript would make
     the model continue from text it cannot see. The adapter rejects it up front.
+
+    ``send_audio_speech_http_request`` takes a raw HTTP payload (``json`` /
+    ``raw_body``), unlike the OpenAI-client-style ``send_audio_speech_request``.
     """
     if not _is_voice_clone_bundle():
         pytest.skip("cloning needs the VoiceClone checkpoint; set M5_TTS_MODEL")
@@ -150,8 +156,6 @@ def test_voice_clone_without_ref_text_is_rejected(omni_server, online_client, re
         "response_format": "wav",
         "ref_audio": ref_audio_data_url,
     }
-    # ``send_audio_speech_http_request`` takes a raw HTTP payload (`json` /
-    # `raw_body`), unlike the OpenAI-client-style ``send_audio_speech_request``.
     online_client.send_audio_speech_http_request(
         {"json": request_config, "timeout": 120},
         err_code=400,

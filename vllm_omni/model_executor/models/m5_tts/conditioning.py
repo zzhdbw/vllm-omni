@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-# Ported from ASLP-lab/M5-TTS ``conditioning.py`` (Apache-2.0).
 """Versioned text-conditioning format for M5-TTS.
+
+Ported from ASLP-lab/M5-TTS ``conditioning.py`` (Apache-2.0); the control-token
+order and the post-processor template are reproduced verbatim because the
+checkpoint's final eight embedding rows are tied to them.
 
 M5 does not read a bare sentence: every prompt is
 ``<|caption_begin|>..<|caption_end|><|accent_begin|>..<|accent_end|>

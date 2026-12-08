@@ -8,6 +8,9 @@ backbone/depth-decoder pair and the 170M Qwen3-TTS 12 Hz codec both run inside
 (``_create_stream_gen()`` stored per-request; one audio chunk yielded per
 forward) so the AR scheduler streams audio progressively.
 
+``compute_logits()`` forces EOS once the last audio chunk has been yielded, so
+``stop_token_ids`` is only a hard backstop.
+
 A two-stage split (talker -> code2wav) was considered and rejected for this
 model: the depth decoder must finish all 16 codebooks before a single frame is
 audible, so the codec cannot start earlier than the frame loop anyway, and the
@@ -37,8 +40,6 @@ M5_TTS_PIPELINE = PipelineConfig(
             engine_output_type="audio",
             sampling_constraints={
                 "detokenize": False,
-                # compute_logits() forces EOS once the last audio chunk has
-                # been yielded; keep a hard backstop as well.
                 "stop_token_ids": [2],
             },
         ),

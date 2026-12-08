@@ -58,7 +58,13 @@ def stream_speech(
     voice: str,
     sample_rate: int,
 ):
-    """Yield independent WAV chunks without replaying previously received PCM."""
+    """Yield independent WAV chunks without replaying previously received PCM.
+
+    A reference transcript is forwarded whenever the caller supplies one: some
+    cloning models condition on the reference *codes*, so a missing transcript
+    makes them continue from text they cannot see (M5-TTS) or reject the request
+    outright.
+    """
     payload = {
         "input": text,
         "voice": voice,
@@ -74,9 +80,6 @@ def stream_speech(
         encoded = io.BytesIO()
         sf.write(encoded, waveform.mean(axis=1), rate, format="WAV")
         payload["ref_audio"] = "data:audio/wav;base64," + pybase64.b64encode(encoded.getvalue()).decode("ascii")
-        # Some cloning models condition on the reference *codes*, so a missing
-        # transcript makes them continue from text they cannot see (M5-TTS) or
-        # reject the request outright. Send it whenever the caller supplies one.
         if ref_text and ref_text.strip():
             payload["ref_text"] = ref_text.strip()
     with httpx.stream("POST", f"{api_base.rstrip('/')}/v1/audio/speech", json=payload, timeout=300.0) as response:

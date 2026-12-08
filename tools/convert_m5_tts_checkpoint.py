@@ -46,7 +46,11 @@ def _resolve_source(src: str) -> Path:
 
 
 def _vocab_size(bundle: Path) -> int | None:
-    """Text vocab size, preferring the checkpoint's own conditioning manifest."""
+    """Text vocab size, preferring the checkpoint's own conditioning manifest.
+
+    The eight conditioning markers are appended at load time and the table is
+    padded to a multiple of 8; upstream's released value is 129,992.
+    """
     conditioning = bundle / "conditioning.json"
     if conditioning.is_file():
         meta = json.loads(conditioning.read_text(encoding="utf-8"))
@@ -57,14 +61,18 @@ def _vocab_size(bundle: Path) -> int | None:
         data = json.loads(tokenizer_json.read_text(encoding="utf-8"))
         vocab = data.get("model", {}).get("vocab", {})
         added = data.get("added_tokens", [])
-        # Eight conditioning markers are appended at load time and the table is
-        # padded to a multiple of 8; upstream's released value is 129,992.
         size = len(vocab) + len(added)
         return size + (-size % 8)
     return None
 
 
 def convert(src: str, dst: str, *, codec: str | None, force: bool) -> Path:
+    """Write a vLLM-Omni-loadable bundle.
+
+    The tokenizer is flattened into the bundle root so both the AR stage (which
+    owns tokenization) and ``_load_m5_tokenizer`` find it without relying on a
+    subdirectory convention.
+    """
     source = _resolve_source(src)
     for name in _REQUIRED:
         if not (source / name).is_file():
@@ -102,8 +110,6 @@ def convert(src: str, dst: str, *, codec: str | None, force: bool) -> Path:
         if (source / optional).is_file():
             shutil.copy2(source / optional, out / optional)
 
-    # Flatten the tokenizer so both the AR stage (owns_tokenizer) and
-    # `_load_m5_tokenizer` find it without a subdirectory convention.
     tokenizer_dir = source / "tokenizer"
     if tokenizer_dir.is_dir():
         (out / "tokenizer").mkdir(exist_ok=True)

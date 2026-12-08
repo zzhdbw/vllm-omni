@@ -78,7 +78,6 @@ class M5TTSNetwork(nn.Module):
             persistent=False,
         )
 
-    # -- embedding ---------------------------------------------------------
     def embed_frames(
         self,
         audio_ids: torch.Tensor,
@@ -97,7 +96,6 @@ class M5TTSNetwork(nn.Module):
         ids = codes + self._codebook_offsets
         return self.audio_embeddings(ids)
 
-    # -- depth decoder -----------------------------------------------------
     def decode_frame_depth(
         self,
         last_h: torch.Tensor,
@@ -107,11 +105,16 @@ class M5TTSNetwork(nn.Module):
         temperature: float,
         generator: torch.Generator | None,
     ) -> torch.Tensor:
-        """Expand ``c0`` into all ``num_codebooks`` ids for this frame."""
+        """Expand ``c0`` into all ``num_codebooks`` ids for this frame.
+
+        The first call consumes two positions -- ``h_t`` and ``embed(c0)`` -- and
+        every later call one, so ``num_codebooks`` positions produce
+        ``num_codebooks - 1`` predictions. The cache is per frame: this is a
+        within-frame autoregressive decoder, not a sequence model.
+        """
         num_cb = self.config.audio_num_codebooks
         max_len = num_cb + 2
         cache = self.decoder.new_cache(max_len)
-        # [h_t, embed(c0)] -> positions 0,1
         curr_h = torch.stack([last_h, self.audio_embeddings(c0)], dim=0)
         positions = torch.arange(2, device=curr_h.device)
         codes = [c0]
@@ -124,7 +127,6 @@ class M5TTSNetwork(nn.Module):
             positions = torch.tensor([cache.length], device=curr_h.device)
         return torch.stack(codes)
 
-    # -- one generation step ----------------------------------------------
     def predict_frame(
         self,
         last_h: torch.Tensor,
@@ -136,6 +138,9 @@ class M5TTSNetwork(nn.Module):
         depth_runner=None,
     ) -> torch.Tensor | None:
         """Predict one frame's codec ids, or ``None`` when the model emits EOS.
+
+        Ids come back in upstream's ``codec_id + 1`` convention and are shifted
+        down here: the codec only understands ``0..2047``.
 
         ``depth_runner`` replays a captured CUDA graph for codebooks 1..N-1.
         Codebook 0 stays eager: its EOS-suppression flag changes per frame (only
@@ -155,7 +160,6 @@ class M5TTSNetwork(nn.Module):
             frame = depth_runner.run(last_h, c0, top_k=top_k, temperature=temperature, generator=generator)
         else:
             frame = self.decode_frame_depth(last_h, c0, top_k=top_k, temperature=temperature, generator=generator)
-        # Upstream stores ``codec_id + 1``; the codec only understands 0..2047.
         return (frame - 1).clamp_(min=0, max=2047)
 
 

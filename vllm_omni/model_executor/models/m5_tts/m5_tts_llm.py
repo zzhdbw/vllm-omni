@@ -174,6 +174,12 @@ class M5Attention(nn.Module):
         sin: torch.Tensor,
         cache: M5LayerKVCache,
     ) -> torch.Tensor:
+        """Attend over the cached prefix plus this call's rows.
+
+        Tensors are ``[1, H, T, D]`` against ``[1, H, L, D]``; the boolean mask
+        keeps causal order across the cached prefix (K/V positions ``0..L-1``,
+        this call's query rows at ``L-T..L-1``) and is only needed when ``T > 1``.
+        """
         t = x.shape[0]
         q = self.q_proj(x).view(t, self.num_heads, self.head_dim)
         k = self.k_proj(x).view(t, self.num_kv_heads, self.head_dim)
@@ -187,8 +193,6 @@ class M5Attention(nn.Module):
             k_all = k_all.repeat_interleave(self.num_groups, dim=1)
             v_all = v_all.repeat_interleave(self.num_groups, dim=1)
 
-        # [1, H, T, D] x [1, H, L, D]; bool mask keeps causal order across the
-        # cached prefix (kv positions 0..L-1, this call's rows at L-T..L-1).
         qh = q.transpose(0, 1).unsqueeze(0)
         kh = k_all.transpose(0, 1).unsqueeze(0)
         vh = v_all.transpose(0, 1).unsqueeze(0)

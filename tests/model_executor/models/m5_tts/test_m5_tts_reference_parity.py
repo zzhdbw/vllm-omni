@@ -47,7 +47,11 @@ def _load_state_dict(repo: str) -> dict[str, torch.Tensor]:
 
 
 def _reference_llama(spec, state_dict: dict[str, torch.Tensor], prefix: str):
-    """Build a stock transformers LlamaModel from the M5-prefixed weights."""
+    """Build a stock transformers LlamaModel from the M5-prefixed weights.
+
+    Only the unused token embedding and derived rotary buffers may stay absent
+    after the load.
+    """
     from transformers import LlamaConfig, LlamaModel
 
     config = LlamaConfig(
@@ -76,7 +80,6 @@ def _reference_llama(spec, state_dict: dict[str, torch.Tensor], prefix: str):
     }
     missing, unexpected = model.load_state_dict(mapped, strict=False)
     assert not unexpected, f"unexpected keys under {prefix}.{sorted(unexpected)[:5]}"
-    # Only the unused token embedding and derived rotary buffers may be absent.
     assert all("rotary" in name or "inv_freq" in name or name == "embed_tokens.weight" for name in missing), sorted(
         missing
     )[:5]

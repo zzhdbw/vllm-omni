@@ -35,8 +35,10 @@ TAIL_TRIM = 2400  # 0.1 s at 24 kHz, matching upstream
 class _StubCodec:
     """Frame-count-faithful stand-in for the Qwen3-TTS codec.
 
-    Emits ``frames * 1920`` samples per call so duration arithmetic, tail
-    trimming and delta slicing are all exercised for real.
+    Emits exactly ``frames * 1920`` samples per call so duration arithmetic, tail
+    trimming and delta slicing are all exercised for real. The waveform also
+    depends on the codes it receives, so two different prompts cannot produce
+    identical audio -- the per-request-state test relies on that.
     """
 
     def __init__(self) -> None:
@@ -46,9 +48,6 @@ class _StubCodec:
         codes = payload["audio_codes"][0]
         frames = int(codes.shape[0])
         self.decode_calls.append(frames)
-        # Content-dependent so two different prompts cannot produce identical
-        # audio (the per-request-state test relies on this), but still exactly
-        # ``frames * 1920`` samples long.
         offset = float(codes.float().mean()) * 1e-3
         wav = torch.arange(frames * SAMPLES_PER_FRAME, dtype=torch.float32) / 1e6 + offset
         return [wav.numpy()], 24000
@@ -100,8 +99,6 @@ def m5_model() -> M5TTSForGeneration:
     model._sample_rate = 24000
     model._stream_gens = {}
     model._ar_last_chunk_flags = []
-    # The depth-decoder CUDA graph is optional; this fixture builds the
-    # object directly, so opt out of it (it needs CUDA + real weights).
     model._depth_runner = None
     return model
 
@@ -134,8 +131,10 @@ def test_custom_voice_prompt_is_text_only(m5_model) -> None:
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_clone_prompt_appends_reference_audio(m5_model) -> None:
-    """Clone prompt = text frames + reference frames, minus the EOS frame."""
-    # 2 s of 24 kHz audio -> 25 codec frames at 12.5 Hz.
+    """Clone prompt = text frames + reference frames, minus the EOS frame.
+
+    Two seconds of 24 kHz audio is 25 codec frames at 12.5 Hz.
+    """
     ref_frames = 25
     frames, _mask, n_text, ref = m5_model._build_prompt(
         {
@@ -152,7 +151,14 @@ def test_clone_prompt_appends_reference_audio(m5_model) -> None:
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_streaming_emits_delta_only_and_exact_duration(m5_model) -> None:
-    """30 frames at 12.5 fps == 2.4 s, minus upstream's 0.1 s tail trim."""
+    """Every emitted sample is new, and the total is a whole number of frames.
+
+    Delta contract (I1): re-sending or dropping a chunk breaks the divisibility
+    of ``(samples + tail trim)`` by the frame size, so this catches duplication
+    without assuming where the LM stopped -- it may emit EOS before the frame cap.
+    Left-context windows must also stay bounded rather than growing with the
+    prefix.
+    """
     m5_model.codec = _StubCodec()
     frames = 30
     chunks = _collect(
@@ -161,14 +167,9 @@ def test_streaming_emits_delta_only_and_exact_duration(m5_model) -> None:
     )
     assert len(chunks) > 1, "expected several streaming chunks"
     audio = torch.cat(chunks)
-    # Delta contract (I1): the total must be an exact whole number of frames
-    # minus the single tail trim. Any re-sent or dropped chunk breaks the
-    # divisibility, so this catches duplication without assuming where the LM
-    # chose to stop (it may emit EOS before the frame cap).
     generated = (audio.numel() + TAIL_TRIM) // SAMPLES_PER_FRAME
     assert generated * SAMPLES_PER_FRAME - TAIL_TRIM == audio.numel()
     assert 6 <= generated <= frames, f"generated {generated} frames, expected 6..{frames}"
-    # Left-context windows must stay bounded, not grow with the prefix.
     assert max(m5_model.codec.decode_calls) <= frames
 
 
@@ -194,7 +195,6 @@ def test_state_is_per_request(m5_model) -> None:
         b_chunks.append(chunk)
     gen_a.close()
     gen_b.close()
-    # Different prompts and seeds cannot yield identical audio by accident.
     assert not torch.equal(torch.cat(a_chunks), torch.cat(b_chunks))
 
 

@@ -69,6 +69,25 @@ class M5TTSAdapter(ARTTSAdapter):
         sampling_params_list: list,
         has_inline_ref_audio: bool,
     ) -> PreparedRequest:
+        """Assemble the engine prompt and per-request parameters.
+
+        The stage tokenizes and builds the real 17-wide frames itself, so the
+        prompt only carries scheduler bookkeeping. Model parameters must be
+        attached to ``additional_information`` as well as returned as
+        ``tts_params``: the serving layer keeps ``tts_params`` for gating and
+        metrics, while the stage reads ``additional_information``. Omitting the
+        copy leaves the stage with empty text and it answers with silence at
+        HTTP 200.
+
+        ``accent``/``caption`` conditioning exists in the model but has no field
+        in the speech request schema, and unknown JSON keys are dropped before an
+        adapter runs (the diffusion-only ``extra_body_params`` mechanism does not
+        cover AR TTS), so those two stay offline-only until a schema field exists.
+
+        ``tokens_input`` returns the narrow ``TokensInput`` TypedDict, which does
+        not declare ``additional_information``; widening it with ``dict(...)``
+        satisfies both the extra key and the ``dict[str, Any]`` prompt contract.
+        """
         del sampling_params_list, has_inline_ref_audio
         server = self.ctx.server
 
@@ -76,31 +95,14 @@ class M5TTSAdapter(ARTTSAdapter):
         if request.language:
             tts_params["lang"] = [request.language]
         if request.voice is not None and request.ref_audio is None:
-            # Custom-voice checkpoints index speakers by integer id.
             voice = str(request.voice).strip()
             tts_params["speaker"] = [int(voice) if voice.isdigit() else voice]
-
-        # NOTE: M5 also conditions on accent/caption markers, but the speech
-        # request schema has no field for them and sets ``extra="ignore"``, so
-        # unknown JSON keys are dropped before an adapter ever sees them (the
-        # diffusion-only ``extra_body_params`` mechanism does not cover AR TTS).
-        # They stay reachable through the offline API's ``additional_information``
-        # and the example scripts; wiring them into HTTP needs a schema field.
 
         if request.ref_audio is not None:
             wav_list, sample_rate, _cache_key = await server._resolve_ref_audio(request.ref_audio)
             tts_params["ref_audio_array"] = (wav_list, sample_rate)
             tts_params["ref_text"] = [request.ref_text]
 
-        # The stage tokenizes and assembles the real 17-wide frames itself; the
-        # prompt is only scheduler bookkeeping. Crucially the model reads its
-        # parameters from `additional_information`, not from `tts_params`
-        # (which the serving layer keeps for gating/metrics) -- omitting this
-        # assignment leaves the stage with an empty `text` and it emits silence.
-        # ``tokens_input`` returns the narrow ``TokensInput`` TypedDict, which
-        # does not declare ``additional_information``. Widen it once so the
-        # extra key (and the PreparedRequest contract, which takes
-        # ``dict[str, Any]``) type-check.
         prompt: dict[str, Any] = dict(
             await make_async(
                 lambda: tokens_input(prompt_token_ids=[1] * _PLACEHOLDER_TOKENS),

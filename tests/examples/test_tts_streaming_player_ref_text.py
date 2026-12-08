@@ -67,7 +67,7 @@ class _FakeResponse:
         return None
 
     def iter_bytes(self, chunk_size: int | None = None):
-        # One 20 ms chunk of silence at 24 kHz, as int16 PCM.
+        """One 20 ms chunk of silence at 24 kHz, as int16 PCM."""
         yield np.zeros(480, dtype="<i2").tobytes()
 
 
@@ -86,7 +86,6 @@ def _sent_payload(player: ModuleType, monkeypatch: pytest.MonkeyPatch, **kwargs:
         return _FakeResponse()
 
     monkeypatch.setattr(player.httpx, "stream", fake_stream)
-    # ``pybase64`` is stubbed above; use the real encoder so the data URL is checkable.
     import base64
 
     monkeypatch.setattr(player, "pybase64", MagicMock(b64encode=base64.b64encode), raising=False)

@@ -24,7 +24,6 @@ from vllm_omni.model_executor.models.m5_tts.m5_tts_network import M5TTSNetwork, 
 
 pytestmark = [pytest.mark.core_model, pytest.mark.tts, pytest.mark.cpu]
 
-# Released M5-TTS-50M checkpoint: backbone 30.42M + decoder 19.01M + tables.
 _RELEASED_TOTAL = 149_850_112
 
 
@@ -76,7 +75,12 @@ def test_flavor_specs_match_upstream_head_dims(flavor):
 
 
 def test_rope_inv_freq_matches_llama3_formula():
-    """theta 5e5 + factor 32 + high 4.0 / low 1.0, blended in the middle band."""
+    """theta 5e5 + factor 32 + high 4.0 / low 1.0, blended in the middle band.
+
+    The trailing assertion requires the rescaling to actually bite -- at least
+    one frequency divided by the factor -- so a config that silently regressed to
+    plain RoPE cannot pass on shape alone.
+    """
     spec = FLAVORS["llama-30M"]
     inv_freq = llama3_rope_inv_freq(spec, torch.device("cpu"))
     dim = spec.head_dim
@@ -93,8 +97,6 @@ def test_rope_inv_freq_matches_llama3_formula():
     expected[middle] = (1 - smooth) * (plain[middle] / spec.rope_scale_factor) + smooth * plain[middle]
 
     torch.testing.assert_close(inv_freq, expected)
-    # The long-context rescaling must actually bite: at least one frequency is
-    # divided by the factor, otherwise the config silently regressed.
     assert (inv_freq < plain).any()
 
 
@@ -143,7 +145,6 @@ def test_kv_cache_grows_by_prompt_length():
         assert cache.length == 5
         stack(torch.randn(1, spec.hidden_size), cache, torch.tensor([5]))
         assert cache.length == 6
-    # A cache sized for 4 positions must reject the 5th frame.
     with pytest.raises(RuntimeError, match="overflow"):
         with torch.inference_mode():
             stack(torch.randn(5, spec.hidden_size), stack.new_cache(4), torch.arange(5))
@@ -195,7 +196,6 @@ def test_predict_frame_returns_codec_range():
             assert frame is not None
             assert frame.shape == (cfg.audio_num_codebooks,)
             assert int(frame.min()) >= 0
-            # 2048-wide codebooks: never emit a code the codec cannot decode.
             assert int(frame.max()) <= 2047
 
 

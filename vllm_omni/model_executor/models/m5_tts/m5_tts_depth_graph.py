@@ -81,20 +81,20 @@ class M5DepthGraphRunner:
         #: Shared K/V storage; each captured graph writes at its own baked offset.
         self.cache = network.decoder.new_cache(self.num_steps + 1)
 
-    # -- one graph body --------------------------------------------------
     def _step(self, graph_index: int, top_k: int) -> None:
+        """Body of one captured graph: decode, sample, re-embed.
+
+        Graph 0 consumes positions 0..1 (context ``h_t`` plus ``embed(c0)``) and
+        predicts codebook 1; every later graph consumes one position.
+        """
         net = self.network
         if graph_index == 0:
-            # Positions 0..1: context h_t plus embed(c0); predicts codebook 1.
             hidden = net.decoder(net.projection(self.prefix), self.cache, self._prefix_positions)
             code_index = 1
         else:
             hidden = net.decoder(net.projection(self.x), self.cache, self._positions[graph_index - 1])
             code_index = graph_index + 1
 
-        # Match ``sample_top_k``, which upcasts logits to float32 before any
-        # temperature/top-k arithmetic. Staying in bf16 here is enough to flip
-        # near-tie argmaxes against the eager path.
         logits = (hidden[-1] @ net.audio_head[code_index - 1]).float()
         logits = logits / self.inv_temp.clamp_min(_TEMPERATURE_FLOOR)
         k = min(int(top_k), logits.numel())
@@ -109,11 +109,13 @@ class M5DepthGraphRunner:
         """Where this graph writes: 0 for the two-position prefix, else 1 per step."""
         return 0 if graph_index == 0 else graph_index + 1
 
-    # -- capture ---------------------------------------------------------
     def _capture(self, top_k: int) -> list[torch.cuda.CUDAGraph]:
-        # Warmup on a side stream: the first execution of each op allocates
-        # workspaces that cannot be allocated from the graph's private pool
-        # during capture.
+        """Capture one graph per position, warming up on a side stream first.
+
+        The warmup matters: the first execution of each op allocates workspaces
+        that cannot come from the graph's private pool during capture, which
+        invalidates the capture.
+        """
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
@@ -140,7 +142,6 @@ class M5DepthGraphRunner:
             self._graphs[top_k] = graphs
         return graphs
 
-    # -- replay ----------------------------------------------------------
     @torch.inference_mode()
     def run(
         self,
@@ -151,12 +152,14 @@ class M5DepthGraphRunner:
         temperature: float,
         generator: torch.Generator | None,
     ) -> torch.Tensor:
-        """Return all ``num_steps`` ids (``codec_id + 1``) for one frame."""
+        """Return all ``num_steps`` ids (``codec_id + 1``) for one frame.
+
+        The copies here fill the static buffers the captured graphs read; they
+        are the one legitimate per-frame copy for a captured region, because
+        allocating fresh tensors would invalidate the graph. Each buffer is a
+        handful of KiB, not an activation.
+        """
         graphs = self.ensure_captured(top_k)
-        # Every ``copy_`` below writes a *static* buffer that the captured
-        # graphs read. This is the one legitimate copy per frame for a captured
-        # region -- the alternative (allocating fresh tensors) invalidates the
-        # graph. The buffers are a handful of KiB, not activations.
         shot = _gumbel_noise((self.num_steps, self.noise.shape[1]), generator, self.device)
         self.noise.copy_(shot)
         self.inv_temp.copy_(torch.tensor([float(temperature)], device=self.device))
@@ -166,8 +169,6 @@ class M5DepthGraphRunner:
         self.codes[0] = c0
         for graph in graphs:
             graph.replay()
-        # 16 int64 ids; cloned because the caller clamps in place and the buffer
-        # is overwritten by the next frame.
         return self.codes.clone()
 
 
