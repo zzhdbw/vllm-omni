@@ -60,7 +60,6 @@ _ENCODERS = [
     ("moss_tts_nano", "text_to_speech/moss_tts_nano/gradio_demo.py", "encode_audio_to_base64", _sr_first),
     ("voxcpm2", "text_to_speech/voxcpm2/gradio_demo.py", "_encode_audio", _sr_first),
     ("audio8_tts", "text_to_speech/audio8_tts/gradio_demo.py", "encode_audio_to_base64", _sr_first),
-    ("m5_tts", "text_to_speech/m5_tts/gradio_demo.py", "encode_audio_to_base64", _sr_first),
     ("qwen3_omni", "qwen3_omni/gradio_demo.py", "audio_to_base64_data_url", _samples_first),
     ("qwen2_5_omni", "qwen2_5_omni/gradio_demo.py", "audio_to_base64_data_url", _samples_first),
     ("minicpmo", "minicpmo/gradio_demo.py", "audio_to_base64_data_url", _two_args),

@@ -994,45 +994,54 @@ multi-token-prediction decoder) driving the Qwen3-TTS 12 Hz speech codec. The
 released `model.safetensors` is ~150M because the 129,992-row Llama-3 text
 embedding table is counted; the codec is a separate 170M checkpoint.
 
-The LM and codec both run inside one generation stage, so audio streams out as
-frames are produced.
+This model has no per-model script: run it through the shared offline entry
+points. The full recipe — conversion, deploy config, conditioning format,
+measured performance and known limits — is
+[`recipes/ASLP/M5-TTS.md`](../../../recipes/ASLP/M5-TTS.md).
 
 **Convert the checkpoint first.** Upstream `config.json` has only five
 architecture fields and no `model_type`, which `AutoConfig` cannot resolve:
 
 ```bash
-python tools/convert_m5_tts_checkpoint.py \\
+python tools/convert_m5_tts_checkpoint.py \
     --src ASLP-lab/M5-TTS-50M-CustomVoice --dst ./M5-TTS-50M-CustomVoice
-python tools/convert_m5_tts_checkpoint.py \\
-    --src ASLP-lab/M5-TTS-50M-VoiceClone --dst ./M5-TTS-50M-VoiceClone
 ```
 
-The codec (`ASLP-lab/M5-TTS-Audio-Tokenizer`) downloads automatically on first
-load; pass `--codec` to the converter to pin a local copy.
+Then either drive the engine directly:
+
+```python
+from vllm import SamplingParams
+from vllm_omni import Omni
+
+omni = Omni(model="./M5-TTS-50M-CustomVoice")
+request = {
+    "prompt": "<|begin_of_text|>",
+    "additional_information": {
+        "text": ["你好，这是 M5-TTS 的语音合成示例。"],
+        "speaker": [1],
+        "lang": ["Chinese"],
+        "max_new_frames": [500],  # 80 ms frames; 500 ~ 40 s
+    },
+}
+for output in omni.generate(request, SamplingParams(temperature=0.9, top_k=10, max_tokens=2048, seed=42)):
+    audio = output.outputs[0].multimodal_output["audio"]
+```
+
+or benchmark it through the shared TTS CLI, which reads this model from
+[`benchmarks/tts/model_configs.yaml`](../../../benchmarks/tts/model_configs.yaml):
 
 ```bash
-# Custom voice: a speaker baked into the CustomVoice checkpoint.
-python examples/offline_inference/text_to_speech/m5_tts/end2end.py \\
-    --model ./M5-TTS-50M-CustomVoice \\
-    --text "你好，这是 M5-TTS 的语音合成示例。" \\
-    --lang Chinese --speaker-id 1
-
-# Zero-shot voice cloning: reference clip plus its transcript.
-python examples/offline_inference/text_to_speech/m5_tts/end2end.py \\
-    --model ./M5-TTS-50M-VoiceClone \\
-    --text "你好，这是克隆出来的声音。" \\
-    --lang Chinese \\
-    --ref-audio /path/to/ref.wav \\
-    --ref-text "参考音频的转录文本。"
+python benchmarks/tts/bench_tts.py --model ASLP-lab/M5-TTS-50M-CustomVoice \
+    --task default_voice --concurrency 1 --num-prompts 1
 ```
 
-- Deploy config: `vllm_omni/deploy/m5_tts.yaml` (auto-loaded; override with `--deploy-config`).
-- `--lang` / `--accent` / `--caption` fill M5's conditioning markers
-  (`<|lang_begin|>`, `<|accent_begin|>`, `<|caption_begin|>`) and travel through
-  `additional_information`, so they work here and through `Omni` — but not yet
-  over `/v1/audio/speech`, whose request schema has no such fields.
-  Omitting them is not the same as a neutral value: it leaves the span empty.
-- Voice cloning requires `--ref-text`; M5 has no embedding-only clone path.
-- `--max-new-frames` is in 80 ms frames (500 ~ 40 s), matching upstream's
-  `max_audio_length_ms` default.
-- Sampling defaults follow upstream `inference.py`: temperature 0.9, top-k 10.
+Notes:
+
+- `voice`/`speaker` selects a voice baked into the `-CustomVoice` checkpoint.
+  Zero-shot cloning uses `-VoiceClone` plus `ref_audio_array` **and** `ref_text`;
+  M5 has no embedding-only clone path.
+- `lang` / `accent` / `caption` fill M5's conditioning markers
+  (`<|lang_begin|>`, `<|accent_begin|>`, `<|caption_begin|>`). They travel
+  through `additional_information`, so they work here and through `Omni` — but
+  not yet over `/v1/audio/speech`, whose request schema has no such fields.
+  Omitting one is not the same as a neutral value: it leaves the span empty.

@@ -1299,48 +1299,58 @@ ASLP-lab M5-TTS: a 50M-parameter LM (30M temporal backbone + 20M local MTP
 depth decoder) driving the Qwen3-TTS 12 Hz codec. Single-stage pipeline; audio
 streams out as frames are produced.
 
-Convert the bundle first — upstream `config.json` has no `model_type`:
+Like every other cloning model here, it is driven through the shared entry
+points rather than a per-model script. Conversion, deploy config, conditioning
+format and measured performance live in
+[`recipes/ASLP/M5-TTS.md`](../../../recipes/ASLP/M5-TTS.md).
 
 ```bash
+# Convert once: upstream config.json carries no model_type.
 python tools/convert_m5_tts_checkpoint.py \
     --src ASLP-lab/M5-TTS-50M-CustomVoice --dst ./M5-TTS-50M-CustomVoice
+
+# --omni selects the vLLM-Omni engine, which auto-loads
+# vllm_omni/deploy/m5_tts.yaml. --served-model-name keeps the demo's model id
+# stable regardless of the checkpoint directory name.
+vllm serve ./M5-TTS-50M-CustomVoice --omni --served-model-name m5_tts --port 8091
 ```
+
+Preset custom voice:
 
 ```bash
-# Custom voice (preset speaker baked into the checkpoint).
-M5_TTS_MODEL=./M5-TTS-50M-CustomVoice ./m5_tts/run_server.sh
-
-python m5_tts/speech_client.py \
-    --text "你好，这是 M5-TTS 的在线合成示例。" --voice 1 --language Chinese --out custom.wav
-
-# Zero-shot voice cloning: ref_audio + ref_text are both required.
-python m5_tts/speech_client.py \
-    --text "你好，这是克隆出来的声音。" --language Chinese \
-    --ref-audio ref.wav --ref-text "参考音频的转录文本。" --out clone.wav
-
-# Interactive UI (preset voices + cloning, with a streaming playback toggle).
-./m5_tts/run_gradio_demo.sh
+curl -X POST http://localhost:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m5_tts","input":"你好，这是 M5-TTS 的在线合成示例。","voice":"1","language":"Chinese","response_format":"wav"}' \
+  -o out.wav
 ```
 
-The demo exposes both modes in one page: mode switch (preset voice vs cloning),
-speaker id, language, a reference-audio upload plus mandatory transcript, and a
-stream toggle that plays audio progressively through the server's PCM stream.
+Zero-shot cloning — `ref_audio` **and** `ref_text` are both required (M5
+conditions on the reference codes; there is no embedding-only path):
+
+```bash
+curl -X POST http://localhost:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m5_tts","input":"This is a cloned voice.","language":"English",
+       "ref_text":"exact transcript of the reference clip",
+       "ref_audio":"data:audio/wav;base64,<...>","response_format":"wav"}' \
+  -o clone.wav
+```
+
+Streaming UI: the shared player already speaks this API, so no per-model demo is
+needed:
+
+```bash
+python apps/tts_streaming_player/gradio_demo.py \
+    --api-base http://localhost:8091 --model m5_tts --voice 1 --sample-rate 24000
+```
 
 Notes:
 
-- `ref_text` is mandatory with `ref_audio`; M5 has no embedding-only clone path.
-  Supplying one without the other returns 4xx instead of silently degrading.
+- The `model` field must be the served id (`GET /v1/models`), i.e. the
+  checkpoint path unless `--served-model-name` was given.
 - `language` fills `<|lang_begin|>…<|lang_end|>`. `accent` and `caption` have no
   field in the speech request schema, and unknown JSON keys are dropped before
-  the adapter runs, so they are **offline-only** for now: pass them through
-  `additional_information` (see the offline example). Extending them to HTTP
-  needs a schema field.
-- The `model` field must be the served id (`GET /v1/models`), which for a plain
-  `vllm serve <path> --omni` is the checkpoint path itself -- not `m5_tts`.
-  Add `--served-model-name m5_tts` if you want the short name.
-- Start with `vllm serve <bundle> --omni`: the `--omni` flag selects the
-  vLLM-Omni engine, which auto-loads `vllm_omni/deploy/m5_tts.yaml`. Plain
-  `vllm serve` falls back to vLLM defaults (`gpu_memory_utilization` 0.92) and
-  fails on a shared GPU. No `--trust-remote-code` / `--enforce-eager` needed.
+  the adapter runs, so they are **offline-only** for now (see the offline
+  example). Extending them to HTTP needs a schema field.
 - Per-request KV cache/RNG/codec state is keyed by request id, so
   `max_num_seqs: 4` in the deploy config is safe.

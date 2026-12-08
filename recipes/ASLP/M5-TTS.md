@@ -61,7 +61,7 @@ Key fields and why:
 | Field | Value | Reason |
 |---|---|---|
 | `enforce_eager` | `true` | Stage-level setting: the model drives its own generator loop rather than vLLM's paged decode path. The loop's hot part (the 15-step depth decoder) is CUDA-graph captured inside the model — see [CUDA graph acceleration](#cuda-graph-acceleration). |
-| `gpu_memory_utilization` | `0.35` | 150M LM (bf16) + 170M codec (fp32) + activation workspace fit comfortably under 4 GiB. |
+| `gpu_memory_utilization` | `0.2` | Measured footprint is 1.6 GiB of GPU memory (150M LM in bf16 + 170M codec in fp32 + activations); 0.2 of an 80 GiB card leaves headroom on a shared GPU. |
 | `trust_remote_code` | `false` | `m5_tts` resolves through vllm-omni's registered `AutoConfig`; remote code would bypass it. |
 | `max_num_seqs` | `4` | Per-request KV cache / RNG / codec state is keyed by request id, so concurrency is safe and lets requests pipeline. Each request owns its own graph buffers, so this does not serialise on the captured loop. |
 | `skip_mm_profiling` | `true` | No multimodal preprocessor to profile. |
@@ -72,7 +72,15 @@ existing Qwen3-TTS 12 Hz codec implementation rather than a second copy.
 
 ## Usage
 
-Custom voice (speaker baked into the CustomVoice checkpoint):
+Start the server once; every path below talks to the same OpenAI-compatible
+endpoint. This model ships no per-model script — run it through the shared
+entry points.
+
+```bash
+vllm serve ./M5-TTS-50M-CustomVoice --omni --served-model-name m5_tts --port 8091
+```
+
+Preset custom voice:
 
 ```bash
 curl -X POST http://localhost:8091/v1/audio/speech \
@@ -85,23 +93,48 @@ Voice cloning (`ref_audio` **and** `ref_text` are both required — M5 has no
 embedding-only clone path):
 
 ```bash
-python examples/online_serving/text_to_speech/m5_tts/speech_client.py \
-  --text "你好，这是克隆出来的声音。" --language Chinese \
-  --ref-audio ref.wav --ref-text "参考音频的转录文本。" --out clone.wav
+curl -X POST http://localhost:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m5_tts","input":"This is a cloned voice.","language":"English",
+       "ref_text":"exact transcript of the reference clip",
+       "ref_audio":"data:audio/wav;base64,<...>","response_format":"wav"}' \
+  -o clone.wav
 ```
 
-Interactive demo (both modes, streaming playback toggle):
+Streaming UI — the shared player speaks this API, including the reference
+transcript field that cloning models need:
 
 ```bash
-./examples/online_serving/text_to_speech/m5_tts/run_gradio_demo.sh
+python apps/tts_streaming_player/gradio_demo.py \
+    --api-base http://localhost:8091 --model m5_tts --voice 1 --sample-rate 24000
 ```
 
-Offline:
+Offline, straight through the engine:
+
+```python
+from vllm import SamplingParams
+from vllm_omni import Omni
+
+omni = Omni(model="./M5-TTS-50M-CustomVoice")
+request = {
+    "prompt": "<|begin_of_text|>",
+    "additional_information": {
+        "text": ["你好，这是 M5-TTS 的语音合成示例。"],
+        "speaker": [1],
+        "lang": ["Chinese"],
+        "max_new_frames": [500],  # 80 ms frames; 500 ~ 40 s
+    },
+}
+for output in omni.generate(request, SamplingParams(temperature=0.9, top_k=10, max_tokens=2048, seed=42)):
+    audio = output.outputs[0].multimodal_output["audio"]
+```
+
+Or benchmark it through the shared CLI (registered in
+`benchmarks/tts/model_configs.yaml`):
 
 ```bash
-python examples/offline_inference/text_to_speech/m5_tts/end2end.py \
-  --model ./M5-TTS-50M-CustomVoice \
-  --text "你好，这是 M5-TTS 的语音合成示例。" --lang Chinese --speaker-id 1
+python benchmarks/tts/bench_tts.py --model ASLP-lab/M5-TTS-50M-CustomVoice \
+    --task default_voice --concurrency 1 --num-prompts 1
 ```
 
 ## Conditioning

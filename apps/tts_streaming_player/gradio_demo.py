@@ -20,6 +20,11 @@ def main():
     parser.add_argument("--model", default=None, help="Served model id; omitted for a single-model server")
     parser.add_argument("--voice", default="default", help="Voice name the server accepts")
     parser.add_argument("--sample-rate", type=int, default=24000, help="PCM sample rate of the served model")
+    parser.add_argument(
+        "--ref-text",
+        default="",
+        help="Transcript of the reference clip, for models that condition on it (M5-TTS, GLM-TTS, ...)",
+    )
     args = parser.parse_args()
     with gr.Blocks(title="Speech streaming player") as demo:
         gr.Markdown(
@@ -28,18 +33,31 @@ def main():
         api = gr.Textbox(value=args.api_base, label="Speech server URL")
         text = gr.Textbox(value="Hello, this is a streamed sentence.", label="Text")
         reference = gr.Audio(type="filepath", label="Reference voice (optional)")
+        ref_text = gr.Textbox(
+            value=args.ref_text,
+            label="Reference transcript (required by some cloning models)",
+        )
         audio = gr.Audio(streaming=True, autoplay=True, label="Generated speech")
         # A partial of the generator function keeps it one for Gradio, which
         # streams a handler only when inspect.isgeneratorfunction says so.
         gr.Button("Speak").click(
             functools.partial(stream_speech, model=args.model, voice=args.voice, sample_rate=args.sample_rate),
-            [api, text, reference],
+            [api, text, reference, ref_text],
             audio,
         )
     demo.launch()
 
 
-def stream_speech(api_base: str, text: str, reference: str | None, *, model: str | None, voice: str, sample_rate: int):
+def stream_speech(
+    api_base: str,
+    text: str,
+    reference: str | None,
+    ref_text: str | None = None,
+    *,
+    model: str | None,
+    voice: str,
+    sample_rate: int,
+):
     """Yield independent WAV chunks without replaying previously received PCM."""
     payload = {
         "input": text,
@@ -56,6 +74,11 @@ def stream_speech(api_base: str, text: str, reference: str | None, *, model: str
         encoded = io.BytesIO()
         sf.write(encoded, waveform.mean(axis=1), rate, format="WAV")
         payload["ref_audio"] = "data:audio/wav;base64," + pybase64.b64encode(encoded.getvalue()).decode("ascii")
+        # Some cloning models condition on the reference *codes*, so a missing
+        # transcript makes them continue from text they cannot see (M5-TTS) or
+        # reject the request outright. Send it whenever the caller supplies one.
+        if ref_text and ref_text.strip():
+            payload["ref_text"] = ref_text.strip()
     with httpx.stream("POST", f"{api_base.rstrip('/')}/v1/audio/speech", json=payload, timeout=300.0) as response:
         response.raise_for_status()
         # Native Gradio playback benefits from consistent one-second chunks.
