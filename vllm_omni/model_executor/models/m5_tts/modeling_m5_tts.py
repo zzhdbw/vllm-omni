@@ -130,12 +130,12 @@ def normalize_text(text: str, *, lang: str | None = None, accent: str | None = N
             from tn.english.normalizer import Normalizer
 
             normalizer = Normalizer()
-    except Exception:
+    except Exception:  # optional dependency: WeTextProcessing/pynini build missing
         logger.warning_once("M5-TTS: WeTextProcessing unavailable; skipping text normalisation")
         return text
     try:
         return normalizer.normalize(text)
-    except Exception:
+    except Exception:  # TN crashed on this input; raw text is always safe
         logger.warning_once("M5-TTS: text normalisation failed; using raw text")
         return text
 
@@ -309,7 +309,7 @@ class M5TTSForGeneration(nn.Module):
                 runner.ensure_captured(_DEFAULT_TOP_K)
                 self._depth_runner = runner
                 logger.info("M5-TTS: depth-decoder CUDA graphs captured (top_k=%d)", _DEFAULT_TOP_K)
-            except Exception:
+            except Exception:  # optional optimisation: never fail the deployment for it
                 logger.warning(
                     "M5-TTS: CUDA graph capture failed; falling back to the eager depth decoder",
                     exc_info=True,

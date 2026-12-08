@@ -153,6 +153,10 @@ class M5DepthGraphRunner:
     ) -> torch.Tensor:
         """Return all ``num_steps`` ids (``codec_id + 1``) for one frame."""
         graphs = self.ensure_captured(top_k)
+        # Every ``copy_`` below writes a *static* buffer that the captured
+        # graphs read. This is the one legitimate copy per frame for a captured
+        # region -- the alternative (allocating fresh tensors) invalidates the
+        # graph. The buffers are a handful of KiB, not activations.
         shot = _gumbel_noise((self.num_steps, self.noise.shape[1]), generator, self.device)
         self.noise.copy_(shot)
         self.inv_temp.copy_(torch.tensor([float(temperature)], device=self.device))
@@ -162,6 +166,8 @@ class M5DepthGraphRunner:
         self.codes[0] = c0
         for graph in graphs:
             graph.replay()
+        # 16 int64 ids; cloned because the caller clamps in place and the buffer
+        # is overwritten by the next frame.
         return self.codes.clone()
 
 

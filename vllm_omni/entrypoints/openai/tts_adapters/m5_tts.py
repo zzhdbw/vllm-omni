@@ -97,10 +97,16 @@ class M5TTSAdapter(ARTTSAdapter):
         # parameters from `additional_information`, not from `tts_params`
         # (which the serving layer keeps for gating/metrics) -- omitting this
         # assignment leaves the stage with an empty `text` and it emits silence.
-        prompt = await make_async(
-            lambda: tokens_input(prompt_token_ids=[1] * _PLACEHOLDER_TOKENS),
-            executor=server._tts_executor,
-        )()
+        # ``tokens_input`` returns the narrow ``TokensInput`` TypedDict, which
+        # does not declare ``additional_information``. Widen it once so the
+        # extra key (and the PreparedRequest contract, which takes
+        # ``dict[str, Any]``) type-check.
+        prompt: dict[str, Any] = dict(
+            await make_async(
+                lambda: tokens_input(prompt_token_ids=[1] * _PLACEHOLDER_TOKENS),
+                executor=server._tts_executor,
+            )()
+        )
         prompt["additional_information"] = tts_params
         return PreparedRequest(prompt=prompt, tts_params=tts_params, model_type=self.name)
 

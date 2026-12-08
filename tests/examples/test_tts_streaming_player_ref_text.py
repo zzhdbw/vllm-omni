@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
-import io
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -58,7 +57,7 @@ def player() -> ModuleType:
 class _FakeResponse:
     status_code = 200
 
-    def __enter__(self) -> "_FakeResponse":
+    def __enter__(self) -> _FakeResponse:
         return self
 
     def __exit__(self, *exc: Any) -> bool:
