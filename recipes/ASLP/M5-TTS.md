@@ -18,7 +18,7 @@ M5-TTS is frequently quoted as a 50M-parameter model. That number covers **only
 the two Transformer stacks**:
 
 | Component | Parameters |
-|---|---:|
+| --- | ---: |
 | Temporal backbone (8 layers, hidden 512, 8 heads / 2 KV heads) | 30.42 M |
 | Local MTP depth decoder (5 layers, same width) | 19.01 M |
 | **Advertised "50M LM"** | **49.43 M** |
@@ -59,7 +59,7 @@ vllm serve ./M5-TTS-50M-CustomVoice --omni --host 0.0.0.0 --port 8091
 Key fields and why:
 
 | Field | Value | Reason |
-|---|---|---|
+| --- | --- | --- |
 | `enforce_eager` | `true` | Stage-level setting: the model drives its own generator loop rather than vLLM's paged decode path. The loop's hot part (the 15-step depth decoder) is CUDA-graph captured inside the model — see [CUDA graph acceleration](#cuda-graph-acceleration). |
 | `gpu_memory_utilization` | `0.2` | Measured footprint is 1.6 GiB of GPU memory (150M LM in bf16 + 170M codec in fp32 + activations); 0.2 of an 80 GiB card leaves headroom on a shared GPU. |
 | `trust_remote_code` | `false` | `m5_tts` resolves through vllm-omni's registered `AutoConfig`; remote code would bypass it. |
@@ -142,7 +142,7 @@ python benchmarks/tts/bench_tts.py --model ASLP-lab/M5-TTS-50M-CustomVoice \
 M5 does not read a bare sentence. Every prompt is wrapped in four marker pairs,
 and the eight markers occupy the final eight vocabulary ids:
 
-```
+```text
 <|caption_begin|>..<|caption_end|><|accent_begin|>..<|accent_end|>
 <|speaker_start|>..<|speaker_end|><|lang_begin|>..<|lang_end|>{text}
 ```
@@ -170,14 +170,18 @@ All of the following was run end-to-end in the official
 transformers 5.22.2) on one A800-80GB:
 
 | Check | Result |
-|---|---|
-| `tests/model_executor/models/m5_tts/` (L1 + parity + streaming) | **31 passed** |
+| --- | --- |
+| `tests/model_executor/models/m5_tts/` (L1 + parity + streaming + CUDA graph) | **34 passed** |
 | `tests/e2e/offline_inference/test_m5_tts.py` (CustomVoice) | 2 passed, 1 skipped |
 | `tests/e2e/offline_inference/test_m5_tts.py` (VoiceClone) | 1 passed, 2 skipped |
+| `tests/e2e/online_serving/test_m5_tts.py` (CustomVoice) | 2 passed, 2 skipped |
+| `tests/e2e/online_serving/test_m5_tts.py` (VoiceClone) | 2 passed, 2 skipped |
+| `tests/examples/test_tts_streaming_player_ref_text.py` (shared player) | 3 passed |
 | LLaMA stacks vs `transformers.LlamaModel` (released weights) | **bit-exact, max abs err 0.0** |
 | Frame embedding vs upstream `CSM._embed_tokens` | bit-exact |
 | Codec encode→decode roundtrip | 193,920 samples @ 24 kHz, envelope correlation 0.897 |
 | `/v1/audio/speech` non-streaming WAV | 200, 2.54 s @ 24 kHz, finite |
+| TTFA / RTF (streaming, idle A800) | 162-182 ms / 0.22-0.23 |
 | `/v1/audio/speech` `stream=true` PCM | 200, 1.69 s, finite |
 | Voice cloning via API (`ref_audio` + `ref_text`) | 200, 3.98 s (reference correctly excluded) |
 | `ref_audio` without `ref_text` | **400** with an actionable message |
@@ -219,7 +223,7 @@ Measured end-to-end through `/v1/audio/speech` on **one idle A800-80GB**
 temperature 0.9 / top-k 10, default deploy config):
 
 | | eager | CUDA graph | improvement |
-|---|---:|---:|---:|
+| --- | ---: | ---: | ---: |
 | Time to first audio (streaming) | 517 ms | **162-182 ms** | 3.2x |
 | Total latency, 11.5 s of audio | 8.6-9.5 s | **2.6-2.7 s** | 3.4x |
 | RTF (wall / audio) | 0.80 | **0.22-0.23** | 3.5x |
@@ -255,7 +259,7 @@ graph per codebook position and replays them per frame
 CustomVoice checkpoint and the real codec:
 
 | | eager | CUDA graph |
-|---|---:|---:|
+| --- | ---: | ---: |
 | LM per frame | 110.3 ms | **37.7 ms** (2.9x) |
 | Codec per frame | 1.0 ms | 1.0 ms |
 | RTF (LM + codec) | 1.39 (slower than real time) | **0.48** (about 2x real time) |
