@@ -179,6 +179,40 @@ the tests above assert on exact numbers rather than shapes:
    the adapter must also set `prompt["additional_information"]`, otherwise the
    stage sees empty text and returns silence (silent failure, HTTP 200).
 
+## Measured performance
+
+Measured end-to-end through `/v1/audio/speech` on **one idle A800-80GB**
+(24 kHz mono output, 59-character Chinese prompt, ~11.5 s of audio,
+temperature 0.9 / top-k 10, default deploy config):
+
+| | eager | CUDA graph | improvement |
+|---|---:|---:|---:|
+| Time to first audio (streaming) | 517 ms | **162-182 ms** | 3.2x |
+| Total latency, 11.5 s of audio | 8.6-9.5 s | **2.6-2.7 s** | 3.4x |
+| RTF (wall / audio) | 0.80 | **0.22-0.23** | 3.5x |
+| Real-time factor | 1.25x realtime | **4.3-4.5x realtime** | — |
+| Cost per 80 ms frame | 64 ms | **17.9 ms** | 3.6x |
+| 4 concurrent requests, aggregate RTF | 0.80 | 0.24-0.25 | — |
+
+Other measured numbers:
+
+- **Startup**: 53 s from process launch to `/health` 200 (interpreter + vLLM
+  import, weight load, codec load, 0.8 s of graph capture).
+- **Footprint**: 1.6 GiB GPU memory, 1.9 GiB RSS.
+- **Codec is not the bottleneck**: ~1 ms per 80 ms frame, versus 17.9 ms for the
+  LM loop.
+
+Two caveats worth knowing before quoting these:
+
+- Concurrency does **not** raise aggregate throughput here. Four parallel
+  requests take ~1.5x the wall time of one and land at the same aggregate RTF,
+  because a request's AR loop runs serially in the stage worker and the GPU is
+  already far from saturated at batch 1. The win is per-request latency, not
+  batching.
+- These are GPU numbers. Upstream reports 0.653 RTF for four-core **CPU**
+  streaming; the two are not comparable, and this integration does not target
+  the CPU path.
+
 ## CUDA graph acceleration
 
 The depth decoder runs 15 x 5 layer-steps per 80 ms frame at sequence length 1,

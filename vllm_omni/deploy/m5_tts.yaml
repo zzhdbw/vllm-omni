@@ -11,10 +11,10 @@
 #     hot part (the 15-step depth decoder) is CUDA-graph captured inside the
 #     model, which is where the 2.9x speedup comes from
 #     (see m5_tts_depth_graph.py). Set use_cuda_graph=false to fall back.
-#   * gpu_memory_utilization=0.20 -- the real footprint is ~3 GiB (150M LM in
-#     bf16 + 170M codec in fp32 + the codec's activation workspace), so 0.2 of
-#     an 80 GiB card is generous headroom. Keep it low: this is a tiny model and
-#     a high fraction makes startup fail on a shared GPU that is already busy
+#   * gpu_memory_utilization=0.20 -- the measured footprint is ~1.6 GiB of GPU
+#     memory (150M LM in bf16 + 170M codec in fp32 + activations), so 0.2 of an
+#     80 GiB card is generous headroom. Keep it low: this is a tiny model and a
+#     high fraction makes startup fail on a shared GPU that is already busy
 #     ("Free memory ... is less than desired GPU memory utilization").
 #   * trust_remote_code=false -- the converted config resolves m5_tts through
 #     vllm-omni's AutoConfig registration; enabling remote code would bypass it.
