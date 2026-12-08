@@ -172,17 +172,31 @@ def test_depth_decoder_position_budget():
     assert seen["cache_before"] == n_cb - 1  # cache holds h_t + every earlier codebook
 
 
-def test_predict_frame_returns_codec_range_or_none():
+def test_predict_frame_returns_codec_range():
+    """EOS suppressed -> always a full frame of codec-legal ids.
+
+    ``forbid_eos=False`` lets codebook 0 sample id 0 (end-of-speech) and return
+    ``None``, which made an earlier version of this test fail about one run in
+    ``audio_vocab_size`` depending on the shared RNG state. Pin both the flag
+    and the generator so the assertion is about the id range, not luck.
+    """
     cfg = _tiny_config()
     net = M5TTSNetwork(cfg).eval()
     last_h = torch.randn(cfg.backbone_spec.hidden_size)
     with torch.inference_mode():
-        frame = net.predict_frame(last_h, top_k=8, temperature=1.0, generator=None, forbid_eos=False)
-    assert frame is not None
-    assert frame.shape == (cfg.audio_num_codebooks,)
-    assert int(frame.min()) >= 0
-    # 2048-wide codebooks: never emit a code the codec cannot decode.
-    assert int(frame.max()) <= 2047
+        for seed in range(8):
+            frame = net.predict_frame(
+                last_h,
+                top_k=8,
+                temperature=1.0,
+                generator=torch.Generator().manual_seed(seed),
+                forbid_eos=True,
+            )
+            assert frame is not None
+            assert frame.shape == (cfg.audio_num_codebooks,)
+            assert int(frame.min()) >= 0
+            # 2048-wide codebooks: never emit a code the codec cannot decode.
+            assert int(frame.max()) <= 2047
 
 
 def test_sample_top_k_forbid_zero_blocks_eos():
