@@ -24,7 +24,7 @@ For the full list of supported architectures across all modalities, see
 | GLM-TTS | `zai-org/GLM-TTS` | ✓ (`ref_audio`+`ref_text`, required) | ✓ (PCM stream) | — | ✓ |
 | IndexTTS-2 | `IndexTeam/IndexTTS-2` | ✓ (`ref_audio` or uploaded `voice`) | `stream=true` response, non-chunk | uploaded audio voice only; no presets | — |
 | IndexTTS-2.5 | native `checkpoints/` bundle | ✓ (`ref_audio` or uploaded `voice`) | `stream=true` response, non-chunk | uploaded audio voice only; no presets | — |
-| M5-TTS | `ASLP-lab/M5-TTS-50M-{CustomVoice,VoiceClone}` | ✓ (`ref_audio`+`ref_text`, required) | ✓ (PCM stream) | preset speaker id (custom voice); `language` + `extra_body.accent` / `extra_body.caption` | — |
+| M5-TTS | `ASLP-lab/M5-TTS-50M-{CustomVoice,VoiceClone}` | ✓ (`ref_audio`+`ref_text`, required) | ✓ (PCM stream) | preset speaker id (custom voice); `language` (accent/caption are offline-only) | — |
 | Ming-omni-tts | `inclusionAI/Ming-omni-tts-0.5B` | ✓ (`ref_audio` / `speaker_embedding`) | ✓ (PCM stream) | IP labels + structured `instructions` | — |
 | Ming-flash-omni-TTS | `Jonathan1909/Ming-flash-omni-2.0` | — (caption-controlled) | — | caption fields (`instructions`) | — |
 | MOSS-TTS-Nano | `OpenMOSS-Team/MOSS-TTS-Nano` | ✓ (`ref_audio` required) | ✓ (PCM stream) | — | ✓ |
@@ -1317,14 +1317,24 @@ python m5_tts/speech_client.py \
 python m5_tts/speech_client.py \
     --text "你好，这是克隆出来的声音。" --language Chinese \
     --ref-audio ref.wav --ref-text "参考音频的转录文本。" --out clone.wav
+
+# Interactive UI (preset voices + cloning, with a streaming playback toggle).
+./m5_tts/run_gradio_demo.sh
 ```
+
+The demo exposes both modes in one page: mode switch (preset voice vs cloning),
+speaker id, language, a reference-audio upload plus mandatory transcript, and a
+stream toggle that plays audio progressively through the server's PCM stream.
 
 Notes:
 
 - `ref_text` is mandatory with `ref_audio`; M5 has no embedding-only clone path.
   Supplying one without the other returns 4xx instead of silently degrading.
 - `language` fills `<|lang_begin|>…<|lang_end|>`. `accent` and `caption` have no
-  OpenAI-schema field; pass them via `extra_body`.
+  field in the speech request schema, and unknown JSON keys are dropped before
+  the adapter runs, so they are **offline-only** for now: pass them through
+  `additional_information` (see the offline example). Extending them to HTTP
+  needs a schema field.
 - The `model` field must be the served id (`GET /v1/models`), which for a plain
   `vllm serve <path> --omni` is the checkpoint path itself -- not `m5_tts`.
   Add `--served-model-name m5_tts` if you want the short name.

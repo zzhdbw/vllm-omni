@@ -90,6 +90,12 @@ python examples/online_serving/text_to_speech/m5_tts/speech_client.py \
   --ref-audio ref.wav --ref-text "参考音频的转录文本。" --out clone.wav
 ```
 
+Interactive demo (both modes, streaming playback toggle):
+
+```bash
+./examples/online_serving/text_to_speech/m5_tts/run_gradio_demo.sh
+```
+
 Offline:
 
 ```bash
@@ -108,8 +114,10 @@ and the eight markers occupy the final eight vocabulary ids:
 <|speaker_start|>..<|speaker_end|><|lang_begin|>..<|lang_end|>{text}
 ```
 
-- `language` maps to `lang`; `accent` (e.g. `chuan`, `yue`) and `caption` have
-  no OpenAI-schema field and go through `extra_body`.
+- `language` maps to `lang`. `accent` (e.g. `chuan`, `yue`) and `caption` have
+  no field in the speech request schema, and Pydantic drops unknown JSON keys
+  before the adapter runs, so they are **offline-only** today (offline examples
+  and `Omni` pass them via `additional_information`).
 - An omitted condition is **not** a neutral value: it leaves the span empty.
   Upstream treats `None` as unspecified and `"0"`/empty as `None` speaker.
 - Getting the format wrong does not crash — it produces the wrong accent or a

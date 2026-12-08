@@ -1028,8 +1028,10 @@ python examples/offline_inference/text_to_speech/m5_tts/end2end.py \\
 
 - Deploy config: `vllm_omni/deploy/m5_tts.yaml` (auto-loaded; override with `--deploy-config`).
 - `--lang` / `--accent` / `--caption` fill M5's conditioning markers
-  (`<|lang_begin|>`, `<|accent_begin|>`, `<|caption_begin|>`). Omitting them is
-  not the same as a neutral value: it leaves the span empty.
+  (`<|lang_begin|>`, `<|accent_begin|>`, `<|caption_begin|>`) and travel through
+  `additional_information`, so they work here and through `Omni` — but not yet
+  over `/v1/audio/speech`, whose request schema has no such fields.
+  Omitting them is not the same as a neutral value: it leaves the span empty.
 - Voice cloning requires `--ref-text`; M5 has no embedding-only clone path.
 - `--max-new-frames` is in 80 ms frames (500 ~ 40 s), matching upstream's
   `max_audio_length_ms` default.
