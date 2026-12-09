@@ -19,12 +19,21 @@ max position 2048).
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import m5_tts_fused as fused
 from .configuration_m5_tts import M5StackSpec
+
+
+def _fused_enabled(device: torch.device) -> bool:
+    """Triton fusion is on by default where it can run; the env var forces it off."""
+    if os.environ.get("M5_TTS_FUSED_KERNELS", "1") == "0":
+        return False
+    return fused.fused_kernels_available(device)
 
 
 class M5RMSNorm(nn.Module):
@@ -34,6 +43,8 @@ class M5RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _fused_enabled(x.device):
+            return fused.rms_norm(x, self.weight, self.eps)
         input_dtype = x.dtype
         x = x.float()
         x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
@@ -79,6 +90,8 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    if _fused_enabled(x.device):
+        return fused.apply_rope(x, cos, sin)
     return x * cos + _rotate_half(x) * sin
 
 
@@ -166,6 +179,20 @@ class M5Attention(nn.Module):
         self.k_proj = nn.Linear(spec.hidden_size, spec.num_kv_heads * spec.head_dim, bias=False)
         self.v_proj = nn.Linear(spec.hidden_size, spec.num_kv_heads * spec.head_dim, bias=False)
         self.o_proj = nn.Linear(spec.num_heads * spec.head_dim, spec.hidden_size, bias=False)
+        self._qkv_weight: torch.Tensor | None = None
+
+    def _fused_qkv(self, x: torch.Tensor) -> torch.Tensor:
+        """Q, K and V in one GEMV instead of three.
+
+        The three projections read the same input row, so at batch size 1 each is
+        a latency-bound GEMV; concatenating their weights turns three launches
+        into one. Built lazily because weights are copied in after construction.
+        """
+        weight = self._qkv_weight
+        if weight is None or weight.dtype != self.q_proj.weight.dtype:
+            weight = torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0)
+            self._qkv_weight = weight
+        return F.linear(x, weight)
 
     def forward(
         self,
@@ -181,9 +208,18 @@ class M5Attention(nn.Module):
         this call's query rows at ``L-T..L-1``) and is only needed when ``T > 1``.
         """
         t = x.shape[0]
-        q = self.q_proj(x).view(t, self.num_heads, self.head_dim)
-        k = self.k_proj(x).view(t, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(x).view(t, self.num_kv_heads, self.head_dim)
+        use_fused = _fused_enabled(x.device)
+        if use_fused:
+            qkv = self._fused_qkv(x)
+            q_end = self.num_heads * self.head_dim
+            k_end = q_end + self.num_kv_heads * self.head_dim
+            q = qkv[:, :q_end].view(t, self.num_heads, self.head_dim)
+            k = qkv[:, q_end:k_end].view(t, self.num_kv_heads, self.head_dim)
+            v = qkv[:, k_end:].view(t, self.num_kv_heads, self.head_dim)
+        else:
+            q = self.q_proj(x).view(t, self.num_heads, self.head_dim)
+            k = self.k_proj(x).view(t, self.num_kv_heads, self.head_dim)
+            v = self.v_proj(x).view(t, self.num_kv_heads, self.head_dim)
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
         k_all, v_all = cache.append(k, v)
@@ -212,9 +248,18 @@ class M5MLP(nn.Module):
         self.gate_proj = nn.Linear(spec.hidden_size, spec.intermediate_size, bias=False)
         self.up_proj = nn.Linear(spec.hidden_size, spec.intermediate_size, bias=False)
         self.down_proj = nn.Linear(spec.intermediate_size, spec.hidden_size, bias=False)
+        self._gate_up_weight: torch.Tensor | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        if not _fused_enabled(x.device):
+            return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        weight = self._gate_up_weight
+        if weight is None or weight.dtype != self.gate_proj.weight.dtype:
+            weight = torch.cat([self.gate_proj.weight, self.up_proj.weight], dim=0)
+            self._gate_up_weight = weight
+        gate_up = F.linear(x, weight)
+        gate, up = gate_up.chunk(2, dim=-1)
+        return self.down_proj(fused.silu_mul(gate, up))
 
 
 class M5DecoderLayer(nn.Module):
@@ -226,7 +271,13 @@ class M5DecoderLayer(nn.Module):
         self.post_attention_layernorm = M5RMSNorm(spec.hidden_size, spec.rms_norm_eps)
 
     def forward(self, x, cos, sin, cache):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, cache)
+        attn_out = self.self_attn(self.input_layernorm(x), cos, sin, cache)
+        if _fused_enabled(x.device):
+            total, normed = fused.add_rms_norm(
+                attn_out, x, self.post_attention_layernorm.weight, self.post_attention_layernorm.eps
+            )
+            return total + self.mlp(normed)
+        x = x + attn_out
         return x + self.mlp(self.post_attention_layernorm(x))
 
 

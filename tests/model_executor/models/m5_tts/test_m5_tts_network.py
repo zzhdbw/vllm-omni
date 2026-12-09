@@ -605,3 +605,53 @@ def test_released_parameter_count():
     assert core == 49_428_480, f"backbone+decoder drifted: {core:,}"
     assert tables == 100_421_632, f"embedding/head tables drifted: {tables:,}"
     assert total == _RELEASED_TOTAL, f"total drifted: {total:,}"
+
+
+def test_fused_kernels_match_the_torch_path():
+    """The Triton kernels must reproduce the reference expressions on GPU.
+
+    They accumulate in float32 where torch evaluates in bf16, so results agree to
+    within a bf16 ulp rather than bit for bit; the CPU parity suite keeps the
+    torch path, which is the bit-exact reference against transformers. This is the
+    only place the fused kernels are exercised.
+    """
+    from vllm_omni.model_executor.models.m5_tts import m5_tts_fused as fused
+
+    if not fused.fused_kernels_available("cuda"):
+        pytest.skip("Triton/CUDA unavailable")
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+
+    torch.manual_seed(0)
+    hidden, heads, head_dim = 512, 8, 64
+    x = torch.randn(4, hidden, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(hidden, device="cuda", dtype=torch.bfloat16)
+
+    normed = fused.rms_norm(x, weight, 1e-5)
+    xf = x.float()
+    ref = (weight * xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-5)).to(x.dtype)
+    torch.testing.assert_close(normed, ref, rtol=1e-2, atol=1e-2)
+
+    gate = torch.randn(4, 1024, device="cuda", dtype=torch.bfloat16)
+    up = torch.randn(4, 1024, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(fused.silu_mul(gate, up), torch.nn.functional.silu(gate) * up, rtol=1e-2, atol=1e-2)
+
+    q = torch.randn(4, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    cos = torch.randn(4, 1, head_dim, device="cuda", dtype=torch.bfloat16)
+    sin = torch.randn(4, 1, head_dim, device="cuda", dtype=torch.bfloat16)
+    got = fused.apply_rope(q, cos, sin)
+    half = head_dim // 2
+    rotated = torch.cat((-q[..., half:], q[..., :half]), dim=-1)
+    torch.testing.assert_close(got, q * cos + rotated * sin, rtol=1e-2, atol=1e-2)
+
+    attn_out = torch.randn(4, hidden, device="cuda", dtype=torch.bfloat16)
+    total, normed2 = fused.add_rms_norm(attn_out, x, weight, 1e-5)
+    expected_total = x + attn_out
+    torch.testing.assert_close(total, expected_total, rtol=1e-2, atol=1e-2)
+    ef = expected_total.float()
+    torch.testing.assert_close(
+        normed2,
+        (weight * ef * torch.rsqrt(ef.pow(2).mean(-1, keepdim=True) + 1e-5)).to(x.dtype),
+        rtol=1e-2,
+        atol=1e-2,
+    )

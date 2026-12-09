@@ -343,6 +343,43 @@ Two caveats worth knowing before quoting these:
   streaming; the two are not comparable and this integration does not target the
   CPU path.
 
+## Kernel fusion
+
+At serving batch size the depth decoder is launch- and latency-bound, not
+compute-bound: a profile of one 80 ms frame shows **3705 kernel launches** whose
+average duration is ~3 us. `m5_tts_fused.py` collapses the per-layer elementwise
+chains into single Triton kernels and merges the projections whose weights can be
+concatenated at load time:
+
+| Fusion | Before | After |
+| --- | --- | --- |
+| RMSNorm (`pow`, `mean`, `rsqrt`, two multiplies) | ~5 launches | 1 (`_rms_norm_kernel`) |
+| Residual add + RMSNorm | 2+ launches | 1 (`_add_rms_norm_kernel`) |
+| SwiGLU (`silu`, `mul`) | 2 launches | 1 (`_silu_mul_kernel`) |
+| RoPE (`rotate_half` cat, two muls, add) | ~5 launches | 1 (`_rope_kernel`) |
+| Q/K/V projections | 3 GEMVs | 1 (concatenated weight) |
+| Gate/up projections | 2 GEMVs | 1 (concatenated weight) |
+
+Measured on one A800-80GB, one 80 ms frame of the depth decoder, CUDA graph
+replay:
+
+| Metric | torch path | fused path | change |
+| --- | ---: | ---: | ---: |
+| kernel launches per frame | 3705 | **1580** | -57% |
+| GPU time per frame | 12.72 ms | **6.72 ms** | 1.89x |
+| graph replay per frame | 13.93 ms | **7.19 ms** | 1.94x |
+| end-to-end streaming RTF (seed 42, 3 runs) | 0.398 | **0.319** | 1.25x |
+
+The end-to-end gain is smaller than the kernel-count gain because the codec
+decode, the scheduler and the HTTP path do not shrink with it.
+
+The kernels accumulate in float32 where the torch path evaluates in bf16, so
+they agree to within one bf16 ulp rather than bit for bit. The CPU parity suite
+keeps the torch path, which is the bit-exact reference against transformers;
+`test_fused_kernels_match_the_torch_path` covers the fused path on GPU.
+`M5_TTS_FUSED_KERNELS=0` restores the torch path (it is also the fallback when
+Triton or CUDA is unavailable).
+
 ## CUDA graph acceleration
 
 The depth decoder runs 15 x 5 layer-steps per 80 ms frame at sequence length 1,
