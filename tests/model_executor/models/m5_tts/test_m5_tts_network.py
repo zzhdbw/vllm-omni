@@ -374,6 +374,80 @@ def test_reference_audio_content_validation():
     assert validate_reference_audio(speech, 24000) is None
 
 
+def _stub_adapter():
+    from unittest.mock import MagicMock
+
+    from vllm_omni.entrypoints.openai.tts_adapters.m5_tts import M5TTSAdapter
+
+    adapter = M5TTSAdapter.__new__(M5TTSAdapter)
+    adapter.ctx = MagicMock()
+    adapter.ctx.server._apply_uploaded_speaker.return_value = None
+    adapter.ctx.engine_client.vllm_config.model_config.hf_config.max_sequence_length = 20
+    adapter._cached_tokenizer = None
+    return adapter
+
+
+def test_adapter_rejects_reserved_conditioning_delimiter():
+    """A caller-supplied marker would raise inside forward and kill the stage."""
+    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+
+    adapter = _stub_adapter()
+    for marker in ("<|caption_begin|>", "<|lang_end|>", "<|speaker_start|>"):
+        err = adapter.validate(OpenAICreateSpeechRequest(input=f"hello {marker} world"))
+        assert err is not None and "delimiter" in err
+
+    ok = adapter.validate(OpenAICreateSpeechRequest(input="plain text"))
+    assert ok is None
+
+
+def test_adapter_rejects_unsupported_public_fields():
+    """Fields M5 cannot honour must 4xx instead of pretending to apply them."""
+    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+
+    adapter = _stub_adapter()
+    cases = {
+        "speaker_embedding": {"speaker_embedding": [0.1, 0.2]},
+        "x_vector_only_mode": {"x_vector_only_mode": True},
+        "task_type": {"task_type": "Base"},
+        "instructions": {"instructions": "whisper softly"},
+    }
+    for field_name, payload in cases.items():
+        err = adapter.validate(OpenAICreateSpeechRequest(input="x", **payload))
+        assert err is not None and field_name in err, field_name
+
+
+def test_prompt_frame_budget_is_checked_at_admission():
+    """Over-long text must be a 400, not an exception inside forward."""
+    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+
+    adapter = _stub_adapter()
+
+    class _WordTokenizer:
+        def encode(self, text):
+            return list(range(len(text.split())))
+
+    adapter._tokenizer = lambda: _WordTokenizer()
+
+    long_err = adapter._prompt_frame_error(OpenAICreateSpeechRequest(input="word " * 100), None)
+    assert long_err is not None and "max_sequence_length" in long_err
+
+    short_err = adapter._prompt_frame_error(OpenAICreateSpeechRequest(input="two words"), None)
+    assert short_err is None
+
+
+def test_truncation_flag_reaches_collect():
+    import torch
+
+    adapter = _stub_adapter()
+    collect: dict = {}
+    adapter.collect_response_metadata({"audio_truncated": [True]}, collect)
+    assert collect.get("audio_truncated") is True
+
+    collect.clear()
+    adapter.collect_response_metadata({"audio_truncated": torch.tensor([0])}, collect)
+    assert "audio_truncated" not in collect
+
+
 def test_request_key_unwraps_list_wrapped_ids():
     """State must key off the scalar id the engine uses for ``on_requests_finished``.
 

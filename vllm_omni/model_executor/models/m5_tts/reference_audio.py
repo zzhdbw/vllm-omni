@@ -15,7 +15,6 @@ from typing import Any
 
 import numpy as np
 
-#: Codec sample rate the reference is resampled to.
 TARGET_SAMPLE_RATE_HZ = 24_000
 
 

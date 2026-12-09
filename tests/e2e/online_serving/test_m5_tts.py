@@ -366,3 +366,151 @@ def test_silent_reference_audio_is_rejected_and_stage_survives(omni_server, onli
     )
     online_client.send_health_http_request({})
     assert online_client.send_audio_speech_request(_smoke_payload(omni_server, ref_audio_data_url))[0].audio_bytes
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_long_prompt_is_rejected_and_stage_survives(omni_server, online_client, ref_audio_data_url) -> None:
+    """Over-long text must 400 at admission and leave the engine usable.
+
+    Before the fix it passed admission, exceeded ``max_sequence_length`` inside
+    model forward, and the engine marked the stage dead for every later request.
+    """
+    if not _is_custom_voice_bundle():
+        pytest.skip("custom-voice case needs the CustomVoice checkpoint; set M5_TTS_MODEL")
+
+    online_client.send_audio_speech_http_request(
+        {
+            "json": {
+                "model": omni_server.model,
+                "input": "word " * 3000,
+                "voice": "1",
+                "language": "English",
+                "response_format": "wav",
+            },
+            "timeout": 120,
+        },
+        err_code=400,
+        err_message="max_sequence_length",
+    )
+    online_client.send_health_http_request({})
+    assert online_client.send_audio_speech_request(_smoke_payload(omni_server, ref_audio_data_url))[0].audio_bytes
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_reserved_conditioning_delimiter_is_rejected(omni_server, online_client) -> None:
+    """A caller-supplied marker is model syntax, not speech."""
+    if not _is_custom_voice_bundle():
+        pytest.skip("custom-voice case needs the CustomVoice checkpoint; set M5_TTS_MODEL")
+
+    online_client.send_audio_speech_http_request(
+        {
+            "json": {
+                "model": omni_server.model,
+                "input": "hello <|caption_begin|> world",
+                "voice": "1",
+                "language": "English",
+                "response_format": "wav",
+            },
+            "timeout": 60,
+        },
+        err_code=400,
+        err_message="delimiter",
+    )
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"speaker_embedding": [0.1, 0.2]},
+        {"x_vector_only_mode": True},
+        {"task_type": "Base"},
+        {"instructions": "whisper softly"},
+    ],
+    ids=["speaker_embedding", "x_vector_only_mode", "task_type", "instructions"],
+)
+def test_unsupported_request_fields_are_rejected(omni_server, online_client, payload) -> None:
+    """Silently ignoring a voice-control field misleads the caller about the voice."""
+    if not _is_custom_voice_bundle():
+        pytest.skip("custom-voice case needs the CustomVoice checkpoint; set M5_TTS_MODEL")
+
+    online_client.send_audio_speech_http_request(
+        {
+            "json": {
+                "model": omni_server.model,
+                "input": "unsupported field",
+                "voice": "1",
+                "language": "English",
+                "response_format": "wav",
+                **payload,
+            },
+            "timeout": 60,
+        },
+        err_code=400,
+        err_message=next(iter(payload)),
+    )
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_max_new_tokens_truncation_is_reported(omni_server, online_client) -> None:
+    """A clipped stream must say so in ``X-Audio-Truncated``."""
+    if not _is_custom_voice_bundle():
+        pytest.skip("custom-voice case needs the CustomVoice checkpoint; set M5_TTS_MODEL")
+
+    import httpx
+
+    response = httpx.post(
+        f"http://{omni_server.host}:{omni_server.port}/v1/audio/speech",
+        json={
+            "model": omni_server.model,
+            "input": "This sentence is deliberately longer than one token of budget.",
+            "voice": "1",
+            "language": "English",
+            "response_format": "wav",
+            "max_new_tokens": 1,
+            "seed": 11,
+        },
+        timeout=300,
+    )
+    assert response.status_code == 200, response.text[:300]
+    assert response.headers.get("X-Audio-Truncated") == "true", response.headers
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_top_k_override_changes_sampling(omni_server, online_client) -> None:
+    """``extra_params.top_k`` must reach the sampler, not just be accepted.
+
+    Same seed and input, different ``top_k``: top-1 is deterministic and must
+    repeat byte-for-byte, while top-10 must produce different audio.
+    """
+    if not _is_custom_voice_bundle():
+        pytest.skip("custom-voice case needs the CustomVoice checkpoint; set M5_TTS_MODEL")
+
+    def _audio(top_k: int) -> bytes:
+        return online_client.send_audio_speech_request(
+            {
+                "model": omni_server.model,
+                "input": "Top-k sensitivity probe.",
+                "voice": "1",
+                "language": "English",
+                "response_format": "wav",
+                "seed": 7,
+                "extra_params": {"top_k": top_k},
+            }
+        )[0].audio_bytes
+
+    top1_a = _audio(1)
+    top1_b = _audio(1)
+    top10 = _audio(10)
+    assert top1_a == top1_b
+    assert top1_a != top10

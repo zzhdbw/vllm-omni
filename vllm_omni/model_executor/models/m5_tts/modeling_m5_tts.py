@@ -334,6 +334,7 @@ class _M5StreamState:
     n_context: int = 0
     n_generated: int = 0
     decoded_frames: int = 0
+    truncated: bool = False
     pending_tail: torch.Tensor | None = None
     rng: torch.Generator | None = None
 
@@ -404,6 +405,7 @@ class M5TTSForGeneration(nn.Module):
 
         self._stream_gens: dict[str, Any] = {}
         self._ar_last_chunk_flags: list[bool] = []
+        self._truncated_requests: dict[str, bool] = {}
 
     def load_weights(self, weights) -> set[str]:
         for _ in weights:
@@ -602,8 +604,12 @@ class M5TTSForGeneration(nn.Module):
         frames, mask, _n_text, ref_codes = self._build_prompt(info, text)
 
         max_seq = self.config.max_sequence_length
-        if frames.shape[0] >= max_seq:
-            raise ValueError(f"M5-TTS prompt is {frames.shape[0]} frames, exceeding max_sequence_length={max_seq}")
+        prompt_truncated = frames.shape[0] >= max_seq
+        if prompt_truncated:
+            n_ref_rows = 0 if ref_codes is None else int(ref_codes.shape[0]) - 1
+            allowed_text = max(1, max_seq - 1 - n_ref_rows)
+            frames = frames[:allowed_text]
+            mask = mask[:allowed_text]
 
         network = self.network
         with torch.inference_mode():
@@ -621,6 +627,7 @@ class M5TTSForGeneration(nn.Module):
                 backbone_cache=cache,
                 prompt_frames=int(frames.shape[0]),
                 rng=rng,
+                truncated=prompt_truncated,
             )
             if ref_codes is not None:
                 state.code_rows = list(ref_codes.unbind(0))
@@ -646,6 +653,7 @@ class M5TTSForGeneration(nn.Module):
                     yield audio.float().cpu(), False
 
                 if frames.shape[0] + step + 1 >= max_seq:
+                    state.truncated = True
                     break
 
                 inputs = (frame + 1).unsqueeze(0)
@@ -663,7 +671,10 @@ class M5TTSForGeneration(nn.Module):
 
             if state.n_generated == 0:
                 raise RuntimeError("M5-TTS generated no audio frames")
+            if state.n_generated >= max_new_frames:
+                state.truncated = True
 
+            self._truncated_requests[_request_key(info)] = bool(state.truncated)
             audio = self._drain_audio(state, final=True, chunk_frames=chunk_frames, left_ctx=left_ctx)
             if audio is not None and audio.numel():
                 yield audio.float().cpu(), True
@@ -698,18 +709,21 @@ class M5TTSForGeneration(nn.Module):
                 multimodal_outputs={
                     "model_outputs": [empty] * len(infos),
                     "sr": [sr_tensor] * len(infos),
+                    "audio_truncated": [False] * len(infos),
                 },
             )
 
         outputs: list[torch.Tensor] = []
         srs: list[torch.Tensor] = []
         last_chunk_flags: list[bool] = []
+        truncated_flags: list[bool] = []
 
         for info in infos:
             if not info or info.get("_is_dummy"):
                 outputs.append(empty)
                 srs.append(sr_tensor)
                 last_chunk_flags.append(True)
+                truncated_flags.append(False)
                 continue
 
             request_key = _request_key(info)
@@ -723,17 +737,19 @@ class M5TTSForGeneration(nn.Module):
                 self._stream_gens.pop(request_key, None)
                 outputs.append(empty)
                 last_chunk_flags.append(True)
+                truncated_flags.append(self._truncated_requests.pop(request_key, False))
             else:
                 if is_last:
                     self._stream_gens.pop(request_key, None)
                 outputs.append(chunk)
                 last_chunk_flags.append(bool(is_last))
+                truncated_flags.append(self._truncated_requests.pop(request_key, False) if is_last else False)
             srs.append(sr_tensor)
 
         self._ar_last_chunk_flags = last_chunk_flags
         return OmniOutput(
             text_hidden_states=hidden,
-            multimodal_outputs={"model_outputs": outputs, "sr": srs},
+            multimodal_outputs={"model_outputs": outputs, "sr": srs, "audio_truncated": truncated_flags},
         )
 
     def on_requests_finished(self, finished_req_ids: set[str] | list[str]) -> None:

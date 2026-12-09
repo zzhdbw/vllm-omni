@@ -35,6 +35,8 @@ talker/code2wav split; M5-TTS replays one shared CUDA-graph runner per request.
 | Reference audio rate | any rate the codec wrapper accepts; resampled to 24 kHz internally |
 | Output | WAV / PCM s16le, 24 kHz mono |
 | Frame rate | 12.5 Hz (80 ms); `max_new_frames: 500` is ~40 s |
+| Prompt budget | `max_sequence_length` 2048 frames, counting the tokenized text (`ref_text + text` when cloning) plus one frame per reference frame; longer prompts are rejected with 400 |
+| Reserved delimiters | The eight conditioning markers (for example `caption_begin`, `lang_end`, `speaker_start`) are rejected with 400 when they appear in `input` or `ref_text` |
 | Sampling | temperature `0.9`, top-k `10` (upstream `inference.py` defaults) |
 | Deploy profile | `vllm_omni/deploy/m5_tts.yaml` (auto-loads for `m5_tts`) |
 
@@ -238,6 +240,8 @@ claim.
 | `ref_audio` without `ref_text` | Rejected with 400 | this recipe |
 | `accent` / dialect, `caption` | Offline-only, untested | [Not validated](#not-validated) |
 | `top_p`, `repetition_penalty` | Rejected with 400 | this recipe |
+| `speaker_embedding`, `x_vector_only_mode`, `task_type`, `instructions` | Rejected with 400 | this recipe |
+| Truncation reporting | `X-Audio-Truncated: true` when a frame cap clipped the audio | this recipe |
 
 ## What "50M" counts
 

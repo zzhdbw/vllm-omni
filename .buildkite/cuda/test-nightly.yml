@@ -214,6 +214,24 @@ steps:
           - pytest -s -v tests/e2e/offline_inference/test_m5_tts.py -m "advanced_model and cuda" --run-level "advanced_model"
         mirror_hardwares: l4_1
 
+      - label: ":full_moon: TTS · M5-TTS VoiceClone Tests with L4"
+        source_file_dependencies: tts_m5_tts_function
+        timeout_in_minutes: 60
+        commands:
+          - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
+          - |
+            set -euo pipefail
+            export M5_TTS_MODEL="${M5_TTS_VOICECLONE_MODEL:-/tmp/M5-TTS-50M-VoiceClone}"
+            if [ ! -f "${M5_TTS_MODEL}/config.json" ]; then
+              python tools/convert_m5_tts_checkpoint.py \
+                --src ASLP-lab/M5-TTS-50M-VoiceClone --dst "${M5_TTS_MODEL}" --force
+            fi
+            export M5_TTS_LM_REPO="${M5_TTS_MODEL}"
+          - pytest -s -v tests/model_executor/models/m5_tts/ -m "full_model and cuda" --run-level "full_model"
+          - pytest -s -v tests/e2e/offline_inference/test_m5_tts.py -m "advanced_model and cuda" --run-level "advanced_model"
+          - pytest -s -v tests/e2e/online_serving/test_m5_tts.py -m "advanced_model and cuda" --run-level "advanced_model"
+        mirror_hardwares: l4_1
+
       - label: ":full_moon: TTS · Perf Test · 2-GPU"
         source_file_dependencies: tts_qwen3_tts_perf
         key: nightly-tts-performance-2gpu
