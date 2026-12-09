@@ -200,13 +200,8 @@ steps:
       - label: ":full_moon: TTS · M5-TTS Model Tests with L4"
         source_file_dependencies: tts_m5_tts_function
         timeout_in_minutes: 60
-        # Parity (bit-exactness against transformers' LlamaModel), the
-        # streaming-runtime suite and the CUDA-graph equivalence suite all need
-        # real weights and a GPU, and live outside tests/e2e/.
         commands:
           - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
-          # Upstream config.json has no model_type: materialise a converted
-          # bundle and point the model-level tests at it.
           - |
             set -euo pipefail
             export M5_TTS_MODEL="${M5_TTS_MODEL:-/tmp/M5-TTS-50M-CustomVoice}"
@@ -216,8 +211,6 @@ steps:
             fi
             export M5_TTS_LM_REPO="${M5_TTS_MODEL}"
           - pytest -s -v tests/model_executor/models/m5_tts/ -m "full_model and cuda" --run-level "full_model"
-          # The e2e cases are L3-marked (they also run on merge); run them here
-          # as well so a nightly failure is attributable without bisecting.
           - pytest -s -v tests/e2e/offline_inference/test_m5_tts.py -m "advanced_model and cuda" --run-level "advanced_model"
         mirror_hardwares: l4_1
 

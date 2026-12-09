@@ -1,26 +1,3 @@
-# M5-TTS deploy: single-stage AR TTS (50M LM + 170M Qwen3-TTS 12 Hz codec).
-# Model: ASLP-lab/M5-TTS-50M-VoiceClone (model_type = "m5_tts").
-#
-# Convert the HF bundle first so the LM carries a `model_type`:
-#   python tools/convert_m5_tts_checkpoint.py \
-#       --src ASLP-lab/M5-TTS-50M-VoiceClone --dst ./M5-TTS-50M-VoiceClone
-#
-# Notable choices:
-#   * enforce_eager=true -- this is the *vLLM stage* setting: the model drives
-#     its own generator loop instead of vLLM's paged decode path. That loop's
-#     hot part (the 15-step depth decoder) is CUDA-graph captured inside the
-#     model, which is where the 2.9x speedup comes from
-#     (see m5_tts_depth_graph.py). Set use_cuda_graph=false to fall back.
-#   * gpu_memory_utilization=0.20 -- the measured footprint is ~1.6 GiB of GPU
-#     memory (150M LM in bf16 + 170M codec in fp32 + activations), so 0.2 of an
-#     80 GiB card is generous headroom. Keep it low: this is a tiny model and a
-#     high fraction makes startup fail on a shared GPU that is already busy
-#     ("Free memory ... is less than desired GPU memory utilization").
-#   * trust_remote_code=false -- the converted config resolves m5_tts through
-#     vllm-omni's AutoConfig registration; enabling remote code would bypass it.
-#   * Per-request state (KV cache, RNG, frame buffer, codec tail) is keyed by
-#     request id, so max_num_seqs > 1 is safe here; 4 lets concurrent requests
-#     pipeline instead of serialising behind one generator.
 async_chunk: false
 
 stages:
@@ -31,14 +8,11 @@ stages:
     trust_remote_code: false
     enable_prefix_caching: false
     async_scheduling: false
-    # M5 conditions on up to 2048 frames (config.max_sequence_length).
     max_model_len: 2048
     max_num_batched_tokens: 2048
     devices: "0"
-    # No multimodal preprocessor: skip the dummy-MM profiling pass.
     skip_mm_profiling: true
     default_sampling_params:
-      # Upstream inference.py defaults (temperature=0.9, topk=10).
       temperature: 0.9
       top_k: 10
       top_p: 1.0

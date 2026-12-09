@@ -142,7 +142,7 @@ def test_frame_embedding_matches_upstream_formula(m5_network: M5TTSNetwork, m5_c
     n_cb = m5_config.audio_num_codebooks
     audio = torch.randint(0, audio_vocab - 2, (seq, n_cb))
     audio_mask = torch.ones(seq, n_cb, dtype=torch.bool)
-    audio_mask[3] = False  # exercise the padding path
+    audio_mask[3] = False
     text = torch.randint(0, m5_config.text_vocab_size, (seq,))
     text_mask = torch.ones(seq, dtype=torch.bool)
 

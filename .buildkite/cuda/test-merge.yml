@@ -122,9 +122,6 @@ steps:
         timeout_in_minutes: 40
         commands:
           - export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
-          # Upstream config.json has no model_type, so the Hub id cannot be
-          # served as-is: materialise a converted bundle once and point both the
-          # server (M5_TTS_MODEL) and the model-level tests (M5_TTS_LM_REPO) at it.
           - |
             set -euo pipefail
             export M5_TTS_MODEL="${M5_TTS_MODEL:-/tmp/M5-TTS-50M-CustomVoice}"

@@ -278,3 +278,91 @@ def test_top_k_above_vocabulary_is_rejected(omni_server, online_client) -> None:
         err_code=400,
         err_message="top_k",
     )
+
+
+def _silent_ref_audio_data_url(seconds: float = 1.0, sample_rate: int = 24000) -> str:
+    """A format-valid but all-zero WAV, as a data URL."""
+    import base64
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(b"\x00\x00" * int(sample_rate * seconds))
+    return "data:audio/wav;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _smoke_payload(omni_server, ref_audio_data_url: str) -> dict:
+    """A request this bundle is expected to answer 200 to."""
+    if _is_voice_clone_bundle():
+        return {
+            "model": omni_server.model,
+            "input": "Still healthy after a rejected request.",
+            "language": "English",
+            "ref_text": REF_TEXT,
+            "ref_audio": ref_audio_data_url,
+            "response_format": "wav",
+            "seed": 5,
+        }
+    return {
+        "model": omni_server.model,
+        "input": "Still healthy after a rejected request.",
+        "voice": "1",
+        "language": "English",
+        "response_format": "wav",
+        "seed": 5,
+    }
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_nested_temperature_zero_is_rejected_and_stage_survives(omni_server, online_client, ref_audio_data_url) -> None:
+    """A nested zero must 400 at admission and leave the engine usable.
+
+    Before the fix it passed admission, raised inside model forward and the
+    engine marked the stage dead: this request 500'd and every later request
+    failed too.
+    """
+    online_client.send_audio_speech_http_request(
+        {
+            "json": {
+                "model": omni_server.model,
+                "input": "invalid nested temperature",
+                "response_format": "wav",
+                "extra_params": {"temperature": 0.0},
+            },
+            "timeout": 60,
+        },
+        err_code=400,
+        err_message="temperature",
+    )
+    online_client.send_health_http_request({})
+    assert online_client.send_audio_speech_request(_smoke_payload(omni_server, ref_audio_data_url))[0].audio_bytes
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_silent_reference_audio_is_rejected_and_stage_survives(omni_server, online_client, ref_audio_data_url) -> None:
+    """Unusable reference audio must 400 at admission, not kill the stage."""
+    online_client.send_audio_speech_http_request(
+        {
+            "json": {
+                "model": omni_server.model,
+                "input": "silent reference",
+                "language": "English",
+                "ref_text": "silent reference",
+                "ref_audio": _silent_ref_audio_data_url(),
+                "response_format": "wav",
+            },
+            "timeout": 120,
+        },
+        err_code=400,
+        err_message="Reference audio",
+    )
+    online_client.send_health_http_request({})
+    assert online_client.send_audio_speech_request(_smoke_payload(omni_server, ref_audio_data_url))[0].audio_bytes

@@ -63,14 +63,20 @@ class M5TTSAdapter(ARTTSAdapter):
         if not request.input or not request.input.strip():
             return "Input text cannot be empty"
 
-        temperature = request.temperature
-        if temperature is not None and (not math.isfinite(float(temperature)) or float(temperature) <= 0):
-            return "temperature must be positive and finite"
+        extra = request.extra_params or {}
+
+        temperature = request.temperature if request.temperature is not None else extra.get("temperature")
+        if temperature is not None:
+            try:
+                temperature = float(temperature)
+            except (TypeError, ValueError):
+                return "temperature must be positive and finite"
+            if not math.isfinite(temperature) or temperature <= 0:
+                return "temperature must be positive and finite"
 
         if request.repetition_penalty is not None:
             return "M5-TTS does not implement repetition_penalty"
 
-        extra = request.extra_params or {}
         unsupported = set(extra) - self.supported_sampling_keys
         if unsupported:
             return f"Unsupported M5-TTS extra_params: {', '.join(sorted(unsupported))}"
@@ -133,6 +139,16 @@ class M5TTSAdapter(ARTTSAdapter):
 
         if request.ref_audio is not None:
             wav_list, sample_rate, _cache_key = await server._resolve_ref_audio(request.ref_audio)
+
+            from vllm_omni.model_executor.models.m5_tts.reference_audio import validate_reference_audio
+
+            content_error = await make_async(
+                lambda: validate_reference_audio(wav_list, sample_rate),
+                executor=server._tts_executor,
+            )()
+            if content_error:
+                raise ValueError(content_error)
+
             tts_params["ref_audio_array"] = (wav_list, sample_rate)
             tts_params["ref_text"] = [request.ref_text]
 
@@ -160,9 +176,10 @@ class M5TTSAdapter(ARTTSAdapter):
         import copy
 
         overrides: dict[str, object] = {}
-        if request.temperature is not None:
-            overrides["temperature"] = float(request.temperature)
         extra = request.extra_params or {}
+        temperature = request.temperature if request.temperature is not None else extra.get("temperature")
+        if temperature is not None:
+            overrides["temperature"] = float(temperature)
         if extra.get("top_k") is not None:
             overrides["top_k"] = int(extra["top_k"])
         if not overrides:

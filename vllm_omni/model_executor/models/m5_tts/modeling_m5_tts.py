@@ -122,12 +122,15 @@ def _prepare_reference_audio(wav_list, sample_rate: int, target_sample_rate: int
     import torch
     import torchaudio
 
+    from .reference_audio import validate_reference_audio
+
+    admission_error = validate_reference_audio(wav_list, sample_rate, target_sample_rate)
+    if admission_error:
+        raise ValueError(admission_error)
+
     audio = np.asarray(wav_list, dtype=np.float32)
     if audio.ndim > 1:
         audio = audio.mean(axis=-1)
-
-    if audio.size == 0 or not np.isfinite(audio).all() or float(np.abs(audio).max()) == 0.0:
-        raise ValueError("Reference audio must be nonempty, finite and non-silent")
 
     if int(sample_rate) != int(target_sample_rate):
         audio = (
@@ -212,12 +215,12 @@ def normalize_text(text: str, *, lang: str | None = None, accent: str | None = N
             from tn.english.normalizer import Normalizer
 
             normalizer = Normalizer()
-    except Exception:  # optional dependency: WeTextProcessing/pynini build missing
+    except Exception:
         logger.warning_once("M5-TTS: WeTextProcessing unavailable; skipping text normalisation")
         return text
     try:
         return normalizer.normalize(text)
-    except Exception:  # TN crashed on this input; raw text is always safe
+    except Exception:
         logger.warning_once("M5-TTS: text normalisation failed; using raw text")
         return text
 
@@ -393,7 +396,7 @@ class M5TTSForGeneration(nn.Module):
                 runner.ensure_captured(_DEFAULT_TOP_K)
                 self._depth_runner = runner
                 logger.info("M5-TTS: depth-decoder CUDA graphs captured (top_k=%d)", _DEFAULT_TOP_K)
-            except Exception:  # optional optimisation: never fail the deployment for it
+            except Exception:
                 logger.warning(
                     "M5-TTS: CUDA graph capture failed; falling back to the eager depth decoder",
                     exc_info=True,

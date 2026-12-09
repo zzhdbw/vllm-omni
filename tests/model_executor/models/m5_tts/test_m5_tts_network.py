@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from pydantic import ValidationError
 
 from vllm_omni.model_executor.models.m5_tts.configuration_m5_tts import (
     DEFAULT_DECODER_FLAVOR,
@@ -171,8 +172,8 @@ def test_depth_decoder_position_budget():
 
     n_cb = cfg.audio_num_codebooks
     assert codes.shape == (n_cb,)
-    assert seen["positions"] == 1  # only the last step is a single position
-    assert seen["cache_before"] == n_cb - 1  # cache holds h_t + every earlier codebook
+    assert seen["positions"] == 1, "only the last step is a single position"
+    assert seen["cache_before"] == n_cb - 1, "cache holds h_t plus every earlier codebook"
 
 
 def test_predict_frame_returns_codec_range():
@@ -246,7 +247,7 @@ def test_all_zero_frame_is_eos(monkeypatch):
 def test_sample_top_k_forbid_zero_blocks_eos():
     """Upstream's ``need_finish`` guard: id 0 must be unreachable early on."""
     logits = torch.zeros(64)
-    logits[0] = 1e4  # would win outright without the guard
+    logits[0] = 1e4
     generator = torch.Generator().manual_seed(0)
     with torch.inference_mode():
         for _ in range(32):
@@ -325,6 +326,52 @@ def test_graph_cache_is_bounded(monkeypatch):
 
     runner.ensure_captured(1)
     assert runner._graph_order[-1] == 1
+
+
+def test_adapter_rejects_nested_zero_temperature():
+    """``extra_params.temperature`` must be validated, not only the top-level field.
+
+    Nested zero used to slip through admission, reach the sampler and raise inside
+    model forward -- the engine answered 500 and marked the stage dead, so every
+    following request failed too.
+    """
+    from unittest.mock import MagicMock
+
+    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+    from vllm_omni.entrypoints.openai.tts_adapters.m5_tts import M5TTSAdapter
+
+    adapter = M5TTSAdapter.__new__(M5TTSAdapter)
+    adapter.ctx = MagicMock()
+    adapter.ctx.server._apply_uploaded_speaker.return_value = None
+
+    request = OpenAICreateSpeechRequest(input="x", extra_params={"temperature": 0.0})
+    err = adapter.validate(request)
+    assert err is not None and "temperature" in err
+
+    for invalid in (-1.0, "hot", float("inf")):
+        with pytest.raises(ValidationError):
+            OpenAICreateSpeechRequest(input="x", extra_params={"temperature": invalid})
+
+    ok = OpenAICreateSpeechRequest(input="x", extra_params={"temperature": 0.5})
+    assert adapter.validate(ok) is None
+    top_level = OpenAICreateSpeechRequest(input="x", temperature=0.5)
+    assert adapter.validate(top_level) is None
+
+
+def test_reference_audio_content_validation():
+    """Unusable reference audio must be rejected at admission, not inside forward."""
+    import numpy as np
+
+    from vllm_omni.model_executor.models.m5_tts.reference_audio import validate_reference_audio
+
+    assert validate_reference_audio(np.zeros(0, dtype=np.float32), 24000)
+    assert validate_reference_audio(np.zeros(24000, dtype=np.float32), 24000)
+    assert validate_reference_audio(np.array([np.nan] * 100, dtype=np.float32), 24000)
+    assert validate_reference_audio(np.array([[np.inf, 0.0]] * 100, dtype=np.float32), 24000)
+
+    speech = np.zeros(24000, dtype=np.float32)
+    speech[12000:13200] = 0.25
+    assert validate_reference_audio(speech, 24000) is None
 
 
 def test_request_key_unwraps_list_wrapped_ids():
@@ -414,7 +461,7 @@ def test_silent_reference_audio_is_rejected():
 
     from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import _prepare_reference_audio
 
-    with pytest.raises(ValueError, match="nonempty, finite and non-silent"):
+    with pytest.raises(ValueError, match="non-silent"):
         _prepare_reference_audio(np.zeros(24000, dtype=np.float32), 24000, 24000)
 
 

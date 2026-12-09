@@ -29,7 +29,7 @@ pytestmark = [pytest.mark.full_model, pytest.mark.tts]
 
 LM_REPO = os.environ.get("M5_TTS_LM_REPO", "ASLP-lab/M5-TTS-50M-CustomVoice")
 SAMPLES_PER_FRAME = 1920
-TAIL_TRIM = 2400  # 0.1 s at 24 kHz, matching upstream
+TAIL_TRIM = 2400
 
 
 class _StubCodec:
@@ -123,10 +123,10 @@ def test_custom_voice_prompt_is_text_only(m5_model) -> None:
     frames, mask, n_text, ref = m5_model._build_prompt(
         {"text": "你好，世界。", "speaker": 1, "lang": "Chinese"}, "你好，世界。"
     )
-    assert frames.shape[1] == 17  # 16 codebooks + text slot
+    assert frames.shape[1] == 17, "17 wide: 16 codebooks plus the text slot"
     assert ref is None
     assert int(mask[:, -1].sum()) == n_text
-    assert not mask[:, :-1].any()  # no audio rows in a text-only prompt
+    assert not mask[:, :-1].any(), "text-only prompt has no audio rows"
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)

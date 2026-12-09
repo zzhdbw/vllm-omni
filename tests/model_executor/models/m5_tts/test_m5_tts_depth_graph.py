@@ -107,7 +107,7 @@ def test_depth_graph_reproduces_eager_computation(setup) -> None:
     )
 
     runner = M5DepthGraphRunner(network, num_steps=network.config.audio_num_codebooks)
-    runner.noise.zero_()  # neutralises the Gumbel term -> deterministic argmax
+    runner.noise.zero_()
     runner.ensure_captured(1)
     graph_codes = runner.run(last_h, c0, top_k=1, temperature=1.0, generator=None).tolist()
 

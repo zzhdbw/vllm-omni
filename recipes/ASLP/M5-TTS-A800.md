@@ -4,8 +4,9 @@
 
 - Vendor: ASLP-lab
 - Model: `ASLP-lab/M5-TTS-50M-CustomVoice`, `ASLP-lab/M5-TTS-50M-VoiceClone`
-- Task: multilingual text-to-speech (Chinese, English and Chinese dialects),
-  preset speakers and zero-shot voice cloning
+- Task: multilingual text-to-speech (Chinese and English; dialect/accent
+  conditioning is offline-only and not validated), preset speakers and
+  zero-shot voice cloning
 - Mode: offline engine and online serving through the OpenAI-compatible
   `/v1/audio/speech` API
 - Hardware: 1x NVIDIA A800-SXM4-80GB
@@ -153,15 +154,15 @@ pytest tests/e2e/online_serving/test_m5_tts.py -m "advanced_model and cuda" -q
 
 | Check | Result |
 | --- | --- |
-| `tests/model_executor/models/m5_tts/` (L1 + parity + streaming + CUDA graph) | **44 passed** |
+| `tests/model_executor/models/m5_tts/` (L1 + parity + streaming + CUDA graph) | **46 passed** |
 | `tests/examples/test_tts_streaming_player_ref_text.py` | **3 passed** |
 | offline e2e, CustomVoice | 2 passed, 1 skipped |
 | offline e2e, VoiceClone | 1 passed, 2 skipped |
-| online e2e, CustomVoice | 7 passed, 2 skipped |
-| online e2e, VoiceClone | 5 passed, 4 skipped |
+| online e2e, CustomVoice | 9 passed, 2 skipped |
+| online e2e, VoiceClone | 7 passed, 4 skipped |
 | LLaMA stacks vs `transformers.LlamaModel` (released weights) | bit-exact, max abs err 0.0 |
 | Frame embedding vs upstream `CSM._embed_tokens` | bit-exact |
-| Codec encode→decode roundtrip | 193,920 samples @ 24 kHz, envelope correlation 0.897 |
+| Codec encode→decode roundtrip | 193,920 samples in and out @ 24 kHz, envelope correlation **0.9964** (hop 240; artifact `codec_roundtrip/`) |
 | Same-seed online requests | byte-identical WAV |
 | Whisper-small WER vs the synthesis text (4 canonical pairs) | 0.00 en / 0.00 zh, both sides |
 | `temperature: 0` / unsupported sampling override / `top_k` out of range | 400 with an actionable message |
@@ -209,9 +210,11 @@ claim.
 ## Not validated
 
 - AMD GPU, Ascend NPU and Intel GPU: no run, no claim.
-- Speaker-similarity (SIM), WER and MOS: **not measured**. Duration, level and
+- Speaker-similarity (SIM) and MOS: **not measured**. Duration, level and
   spectral-envelope comparisons against upstream are reported above, but they
-  are not a perceptual quality claim.
+  are not a perceptual quality or speaker-similarity claim.
+- WER: measured with Whisper-small on four fixed canonical pairs (see the
+  verification table). It is a content-recovery check, not a quality score.
 - Text normalization: upstream uses WeTextProcessing/pynini; this integration
   feeds text through the same conditioning format but the TN dependency is not
   installed or exercised in the tested image.
@@ -317,7 +320,7 @@ were measured back to back on an otherwise idle A800-80GB.
 | `mean_audio_ttfp_ms` | 511 (484-558) | **163 (150-177)** | 3.13x lower |
 | `audio_throughput` (x realtime) | 1.20 (1.12-1.28) | **4.00 (3.73-4.17)** | 3.33x |
 | `mean_e2el_ms` | 4607 (4303-4915) | **1123 (1076-1203)** | 4.10x lower |
-| Process start to `/health` 200 | 54.2 s (50.1-60.4) | 55.9 s (54.2-58.4) | graph capture adds ~0.8 s |
+| Process start to `/health` 200 | 54.1 s (50.0-60.4) | 55.9 s (54.1-58.4) | graph +1.8 s |
 | GPU memory in use while serving | 1791 MiB | 1910 MiB | +119 MiB for the graphs |
 
 At concurrency 1 the graph path synthesises ~4x faster than real time with
