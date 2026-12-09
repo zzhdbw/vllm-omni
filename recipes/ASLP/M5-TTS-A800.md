@@ -391,6 +391,26 @@ is ~3.7 ms depth decoder, ~1.9 ms codec, the backbone call, and the rest is the
 stage/HTTP orchestration around one 80 ms frame. Further kernel fusion has little
 left to win here -- the next lever is the per-frame orchestration, not the math.
 
+### Codec decoder CUDA graph
+
+The codec is the same Qwen3-TTS 12 Hz tokenizer the other TTS models in this
+engine serve through `CUDAGraphDecoderWrapper`, so this recipe reuses that
+wrapper instead of calling `codec.decode()`. The wrapper is captured for every
+window length the chunker can produce (1-40 frames = chunk + left context), so
+replays are exact: `max abs err = 0.0` against eager decoding for every captured
+size. Longer windows (the final flush) fall back to eager.
+
+| Metric | eager codec | graphed codec |
+| --- | ---: | ---: |
+| 40-frame decode | 11.6 ms | **9.85 ms** (1.18x) |
+| per-frame cost at chunk 8 | 1.45 ms | **1.23 ms** |
+| end-to-end streaming RTF (idle A800, steady state) | 0.136 | **0.127** |
+
+Capture costs ~3.3 s at startup (40 shapes). `M5_TTS_CODEC_GRAPH=0` disables it.
+The gain is small because the codec is compute-bound over a 40-frame window, not
+launch-bound; the larger codec win would need persistent decoder state across
+chunks, which this tokenizer does not expose.
+
 ### Codec chunk size is a latency/throughput trade-off
 
 The codec re-decodes a 32-frame left-context window with every chunk, so a small

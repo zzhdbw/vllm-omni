@@ -382,6 +382,7 @@ class M5TTSForGeneration(nn.Module):
         logger.info("Loading M5-TTS speech codec from %s (float32)", codec_path)
         self.codec = load_codec(codec_path, device)
         self._sample_rate = int(self.config.sample_rate)
+        self._codec_graph = self._build_codec_graph(device)
         self._depth_runner = None
         if (
             device.type == "cuda"
@@ -523,8 +524,42 @@ class M5TTSForGeneration(nn.Module):
         mask = torch.cat([mask, audio_mask], dim=0)[:-1]
         return frames, mask, n_text, ref_codes
 
+    def _build_codec_graph(self, device: torch.device):
+        """Capture the codec decoder with the shared wrapper, or ``None``.
+
+        The codec is the same Qwen3-TTS 12 Hz tokenizer that every other TTS
+        model in this repo serves through ``CUDAGraphDecoderWrapper``; M5 called
+        ``codec.decode()`` directly, which pays the decoder's kernel-launch cost
+        on every chunk and returns numpy (so a naive capture deadlocks on the
+        host sync). ``M5_TTS_CODEC_GRAPH=0`` disables it.
+        """
+        if os.environ.get("M5_TTS_CODEC_GRAPH", "1") == "0":
+            return None
+        try:
+            from vllm_omni.model_executor.models.qwen3_tts.cuda_graph_decoder_wrapper import (
+                CUDAGraphDecoderWrapper,
+            )
+
+            max_window = _DEFAULT_CODEC_CHUNK_FRAMES + _DEFAULT_CODEC_LEFT_CONTEXT_FRAMES
+            wrapper = CUDAGraphDecoderWrapper(
+                self.codec.model.decoder,
+                capture_sizes=list(range(1, max_window + 1)),
+                num_quantizers=int(self.config.audio_num_codebooks),
+                enabled=True,
+            )
+            wrapper.warmup(device)
+            logger.info("M5-TTS: codec decoder CUDA graphs captured (%d shapes)", len(wrapper.graphs))
+            return wrapper
+        except Exception:
+            logger.warning("M5-TTS: codec CUDA graph capture failed; decoding eagerly", exc_info=True)
+            return None
+
     def _decode_codes(self, codes: torch.Tensor) -> torch.Tensor:
         """``[T, 16]`` codec ids -> 1-D float32 waveform."""
+        if self._codec_graph is not None:
+            batched = codes.transpose(0, 1).unsqueeze(0)
+            wav = self._codec_graph.decode(batched)
+            return wav.reshape(-1).to(torch.float32)
         wavs, _sr = self.codec.decode({"audio_codes": [codes]})
         wav = torch.as_tensor(wavs[0], dtype=torch.float32, device=self._device).reshape(-1)
         return wav
