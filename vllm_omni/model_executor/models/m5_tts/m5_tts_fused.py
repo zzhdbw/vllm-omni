@@ -431,5 +431,86 @@ __all__ = [
     "fused_kernels_available",
     "rms_norm",
     "sample_top_k_gumbel",
+    "sample_top_k_gumbel_batched",
     "silu_mul",
 ]
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _topk_gumbel_rows_kernel(
+        LOGITS,
+        NOISE,
+        OUT,
+        n_elem,
+        k,
+        forbid_zero: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK)
+        mask = offs < n_elem
+        base = row * n_elem
+        x = tl.load(LOGITS + base + offs, mask=mask, other=float("-inf")).to(tl.float32)
+        if forbid_zero:
+            x = tl.where(offs == 0, -1e5, x)
+
+        remaining = x
+        threshold = tl.min(x)
+        for _ in range(k):
+            current_max = tl.max(remaining)
+            first_index = tl.max(tl.where(remaining == current_max, offs, -1))
+            threshold = current_max
+            remaining = tl.where(offs == first_index, float("-inf"), remaining)
+
+        noise = tl.load(NOISE + base + offs, mask=mask, other=0.0).to(tl.float32)
+        score = tl.where(x >= threshold, x + noise, float("-inf"))
+        best = tl.max(score)
+        code = tl.max(tl.where(score == best, offs, -1))
+        tl.store(OUT + row, code.to(tl.int64))
+
+
+def sample_top_k_gumbel_batched(
+    logits: torch.Tensor,
+    noise: torch.Tensor,
+    *,
+    top_k: int,
+    forbid_zero: bool = False,
+) -> torch.Tensor:
+    """Row-wise top-k threshold + Gumbel-max for ``[B, V]`` logits in one launch.
+
+    One program per row, so a batch of co-scheduled requests completes in a single
+    kernel instead of B launches. Semantics match ``sample_top_k_gumbel`` exactly:
+    the k-th largest is found by removing the first index of the running maximum k
+    times, so duplicates behave like ``torch.topk``.
+    """
+    if logits.dim() != 2:
+        raise ValueError(f"expected [B, V] logits, got shape {tuple(logits.shape)}")
+    rows, n = int(logits.shape[0]), int(logits.shape[1])
+    k = int(min(max(top_k, 1), n))
+
+    if not fused_kernels_available(logits.device) or k > 64:
+        out = torch.empty(rows, dtype=torch.int64, device=logits.device)
+        for row in range(rows):
+            scores = logits[row].float()
+            if forbid_zero:
+                scores = scores.clone()
+                scores[0] = -1e5
+            if k < n:
+                kth = torch.topk(scores, k).values[-1]
+                scores = scores.masked_fill(scores < kth, float("-inf"))
+            out[row] = torch.argmax(scores + noise[row].to(torch.float32))
+        return out
+
+    out = torch.empty(rows, dtype=torch.int64, device=logits.device)
+    _topk_gumbel_rows_kernel[(rows,)](
+        logits.contiguous(),
+        noise.contiguous(),
+        out,
+        n,
+        k,
+        forbid_zero=forbid_zero,
+        BLOCK=triton.next_power_of_2(n),
+    )
+    return out
