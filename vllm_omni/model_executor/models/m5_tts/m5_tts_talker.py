@@ -130,9 +130,9 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
             for row, (index, state, _c0, _info) in enumerate(pending):
                 frame = batched[row]
                 frames[index] = frame
-                hidden_rows[index] = self._advance_backbone(state, frame)
+                hidden_rows[index] = self._advance_backbone(state, frame).unsqueeze(0)
 
-        hidden = torch.stack([h for h in hidden_rows if h is not None])
+        hidden = torch.cat([h for h in hidden_rows if h is not None], dim=0)
         codes = torch.stack(
             [f if f is not None else torch.zeros(n_cb, dtype=torch.long, device=device) for f in frames]
         )
@@ -202,8 +202,10 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
         embeds = self.network.embed_frames(audio_ids, audio_mask, tokens, text_mask)
         start = state.cache.length
         positions = torch.arange(start, start + n, device=device)
-        hidden = self.network.backbone(embeds, state.cache, positions)[-1]
-        state.hidden = hidden
+        hidden = self.network.backbone(embeds, state.cache, positions)
+        # The runner expects one hidden row per input token and selects the rows it
+        # needs with logits_indices; only the last row conditions the next frame.
+        state.hidden = hidden[-1]
         return hidden
 
     def _sampling(self, info: dict) -> tuple[int, float]:

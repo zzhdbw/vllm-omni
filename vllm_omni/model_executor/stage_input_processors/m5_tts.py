@@ -58,9 +58,10 @@ def talker2code2wav_full_payload(
 
 def talker2code2wav_token_only(
     transfer_manager: Any,
-    request: Any,
+    pooling_output: Any = None,
+    request: Any = None,
     **_: Any,
 ) -> dict[str, Any]:
     """Sync-mode placeholder: the payload itself ships through the connector."""
-    del transfer_manager, request
+    del transfer_manager, pooling_output, request
     return {}

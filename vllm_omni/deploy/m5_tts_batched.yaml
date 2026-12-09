@@ -1,4 +1,4 @@
-async_chunk: true
+async_chunk: false
 
 stages:
   - stage_id: 0

@@ -169,7 +169,20 @@ class M5TTSCode2Wav(nn.Module):
             req_id = str(request_ids[index])
             state = self._states.setdefault(req_id, _Code2WavState())
 
-            staged = info.get("codes.audio") if isinstance(info, dict) else None
+            staged = None
+            if isinstance(info, dict):
+                staged = info.get("codes.audio")
+                if staged is None:
+                    nested = info.get("codes")
+                    if isinstance(nested, dict):
+                        staged = nested.get("audio")
+                if staged is None:
+                    # The runner may hand the payload over under a per-step list.
+                    candidates = info.get("multimodal_outputs") or info.get("payload")
+                    if isinstance(candidates, dict):
+                        staged = candidates.get("codes.audio")
+                        if staged is None and isinstance(candidates.get("codes"), dict):
+                            staged = candidates["codes"].get("audio")
             if staged is not None:
                 staged = staged.reshape(-1, staged.shape[-1]).to(self._device).long()
                 state.codes.extend(staged.unbind(0))

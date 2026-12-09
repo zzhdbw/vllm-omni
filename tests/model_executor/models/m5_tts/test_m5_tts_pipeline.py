@@ -53,7 +53,9 @@ def test_deploy_config_has_one_entry_per_stage() -> None:
     path = f"vllm_omni/deploy/{M5_TTS_BATCHED_PIPELINE.default_deploy_config_name}"
     config = yaml.safe_load(open(path))
     assert [stage["stage_id"] for stage in config["stages"]] == [0, 1]
-    assert config["async_chunk"] is True
+    # The full-payload path is the one implemented; async chunking needs its own
+    # stage-0 producer and is not wired yet.
+    assert config["async_chunk"] is False
 
 
 class _FinishedRequest:
