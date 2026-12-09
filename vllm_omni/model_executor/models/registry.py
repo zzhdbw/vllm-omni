@@ -442,6 +442,16 @@ _OMNI_MODELS = {
         "modeling_m5_tts",
         "M5TTSForGeneration",
     ),
+    "M5TTSTalkerForConditionalGeneration": (
+        "m5_tts",
+        "m5_tts_talker",
+        "M5TTSTalkerForConditionalGeneration",
+    ),
+    "M5TTSCode2Wav": (
+        "m5_tts",
+        "m5_tts_code2wav",
+        "M5TTSCode2Wav",
+    ),
     ## MOSS-TTS-Nano
     "MossTTSNanoForCausalLM": (
         "moss_tts_nano",

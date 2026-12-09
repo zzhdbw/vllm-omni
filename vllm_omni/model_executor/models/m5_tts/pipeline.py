@@ -28,6 +28,10 @@ from vllm_omni.outputs.output_modality import (
 )
 
 register_key_accumulation_strategy("audio_truncated", TensorAccumulationStrategy.REPLACE)
+# The talker re-emits a finish flag every step; it is a snapshot, not content.
+register_key_accumulation_strategy("finished", TensorAccumulationStrategy.REPLACE)
+
+_PROC = "vllm_omni.model_executor.stage_input_processors.m5_tts"
 
 M5_TTS_PIPELINE = PipelineConfig(
     model_type="m5_tts",
@@ -52,4 +56,43 @@ M5_TTS_PIPELINE = PipelineConfig(
     ),
 )
 
-__all__ = ["M5_TTS_PIPELINE"]
+M5_TTS_BATCHED_PIPELINE = PipelineConfig(
+    model_type="m5_tts_batched",
+    default_deploy_config_name="m5_tts_batched.yaml",
+    model_arch="M5TTSTalkerForConditionalGeneration",
+    stages=(
+        StagePipelineConfig(
+            stage_id=0,
+            model_stage="m5_tts_talker",
+            supports_native_mrv2_data_plane=True,
+            execution_type=StageExecutionType.LLM_AR,
+            input_sources=(),
+            owns_tokenizer=True,
+            engine_output_type="latent",
+            custom_process_next_stage_input_func=f"{_PROC}.talker2code2wav_full_payload",
+            sampling_constraints={
+                "detokenize": False,
+                "stop_token_ids": [0],
+            },
+            # The talker keeps per-frame state outside the token stream, so a
+            # preemption that drops tokens cannot resume it.
+            recompute_preemption="fail",
+        ),
+        StagePipelineConfig(
+            stage_id=1,
+            model_stage="m5_tts_code2wav",
+            execution_type=StageExecutionType.LLM_GENERATION,
+            supports_native_mrv2_data_plane=True,
+            input_sources=(0,),
+            final_output=True,
+            final_output_type="audio",
+            engine_output_type="audio",
+            model_arch="M5TTSCode2Wav",
+            sync_process_input_func=f"{_PROC}.talker2code2wav_token_only",
+            sampling_constraints={"detokenize": True},
+            requires_full_payload_input=True,
+        ),
+    ),
+)
+
+__all__ = ["M5_TTS_PIPELINE", "M5_TTS_BATCHED_PIPELINE"]
