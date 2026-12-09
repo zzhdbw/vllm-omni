@@ -99,6 +99,7 @@ def m5_model() -> M5TTSForGeneration:
     model._sample_rate = 24000
     model._stream_gens = {}
     model._ar_last_chunk_flags = []
+    model._truncated_requests = {}
     model._depth_runner = None
     return model
 
