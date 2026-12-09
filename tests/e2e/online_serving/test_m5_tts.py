@@ -514,3 +514,58 @@ def test_top_k_override_changes_sampling(omni_server, online_client) -> None:
     top10 = _audio(10)
     assert top1_a == top1_b
     assert top1_a != top10
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+def test_concurrent_requests_do_not_cross_talk(omni_server, online_client) -> None:
+    """Four in-flight requests must produce exactly what they produce alone.
+
+    ``max_num_seqs: 4`` is the deploy default, so request isolation is a user
+    facing promise. Each request has its own text and seed; running them
+    concurrently must reproduce the serial result byte for byte, which rules out
+    shared codec/RNG/KV state and any request-id mix-up.
+    """
+    if not _is_custom_voice_bundle():
+        pytest.skip("custom-voice case needs the CustomVoice checkpoint; set M5_TTS_MODEL")
+
+    import concurrent.futures
+    import hashlib
+
+    prompts = [
+        ("A concurrent request about the sea.", 101),
+        ("B concurrent request about the mountains.", 202),
+        ("C concurrent request about a city at night.", 303),
+        ("D concurrent request about a quiet library.", 404),
+    ]
+
+    def _payload(text: str, seed: int) -> dict:
+        return {
+            "model": omni_server.model,
+            "input": text,
+            "voice": "1",
+            "language": "English",
+            "response_format": "wav",
+            "seed": seed,
+        }
+
+    serial = {}
+    for text, seed in prompts:
+        audio = online_client.send_audio_speech_request(_payload(text, seed))[0].audio_bytes
+        serial[text] = audio
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {
+            text: pool.submit(
+                lambda t=text, s=seed: online_client.send_audio_speech_request(_payload(t, s))[0].audio_bytes
+            )
+            for text, seed in prompts
+        }
+        concurrent_audio = {text: future.result() for text, future in futures.items()}
+
+    for text, _seed in prompts:
+        assert concurrent_audio[text] == serial[text], f"{text!r} differed when run concurrently"
+
+    digests = {hashlib.sha256(concurrent_audio[text]).hexdigest() for text, _ in prompts}
+    assert len(digests) == len(prompts), "distinct prompts produced identical audio"

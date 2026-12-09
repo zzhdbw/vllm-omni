@@ -22,6 +22,12 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.outputs.output_modality import (
+    TensorAccumulationStrategy,
+    register_key_accumulation_strategy,
+)
+
+register_key_accumulation_strategy("audio_truncated", TensorAccumulationStrategy.REPLACE)
 
 M5_TTS_PIPELINE = PipelineConfig(
     model_type="m5_tts",

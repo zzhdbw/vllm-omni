@@ -1031,8 +1031,18 @@ or benchmark it through the shared TTS CLI, which reads this model from
 [`benchmarks/tts/model_configs.yaml`](../../../benchmarks/tts/model_configs.yaml):
 
 ```bash
-python benchmarks/tts/bench_tts.py --model ASLP-lab/M5-TTS-50M-CustomVoice \
-    --task default_voice --concurrency 1 --num-prompts 1
+# server: the benchmark addresses the served id, so pin it explicitly
+vllm serve ./M5-TTS-50M-CustomVoice --omni --served-model-name m5_tts --port 8091
+
+# client: --model must be the model_configs.yaml key, --served-model-name the
+# id the server answers to, and --dataset-path a seed-tts-format directory
+python benchmarks/tts/bench_tts.py \
+    --model ASLP-lab/M5-TTS-50M-CustomVoice \
+    --served-model-name m5_tts \
+    --task default_voice --locale zh \
+    --concurrency 1 --num-prompts 1 \
+    --dataset-path /path/to/seed-tts-text \
+    --host 127.0.0.1 --port 8091
 ```
 
 Notes:

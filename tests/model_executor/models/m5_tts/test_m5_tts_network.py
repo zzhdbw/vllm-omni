@@ -374,6 +374,31 @@ def test_reference_audio_content_validation():
     assert validate_reference_audio(speech, 24000) is None
 
 
+def test_overlong_clone_prompt_fails_fast(monkeypatch):
+    """An over-budget prompt must raise instead of silently dropping the reference.
+
+    Trimming the text half removed every reference frame from the backbone's
+    view while the codec still conditioned on those codes, so the output had the
+    wrong timbre and only a truncated flag to show for it.
+    """
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import M5TTSForGeneration
+
+    model = M5TTSForGeneration.__new__(M5TTSForGeneration)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(max_sequence_length=8, audio_num_codebooks=16, audio_vocab_size=2051)
+    model._device = torch.device("cpu")
+
+    frames = torch.zeros(20, 17, dtype=torch.long)
+    mask = torch.zeros(20, 17, dtype=torch.bool)
+    ref_codes = torch.zeros(10, 16, dtype=torch.long)
+    monkeypatch.setattr(model, "_build_prompt", lambda info, text: (frames, mask, 10, ref_codes))
+
+    with pytest.raises(ValueError, match="max_sequence_length"):
+        next(model._create_stream_gen({"text": ["long"], "ref_text": ["transcript"], "req_id": "r1"}))
+
+
 def _stub_adapter():
     from unittest.mock import MagicMock
 

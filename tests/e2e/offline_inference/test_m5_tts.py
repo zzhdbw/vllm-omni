@@ -152,3 +152,33 @@ def test_m5_tts_deterministic_with_seed(omni_runner: OmniRunner) -> None:
     first = _collect_audio(list(omni.generate(inputs, DEFAULT_SAMPLING))[0])
     second = _collect_audio(list(omni.generate(inputs, DEFAULT_SAMPLING))[0])
     torch.testing.assert_close(first, second, rtol=0, atol=0)
+
+
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_m5_tts_overlong_clone_prompt_fails_fast(omni_runner: OmniRunner) -> None:
+    """A clone prompt over the frame budget must raise, not drop the reference.
+
+    Trimming the text half used to drop every reference frame from the
+    backbone's view while the codec still conditioned on them, which produced
+    audio with the wrong timbre and only a truncated flag to show for it.
+    """
+    if not _is_voice_clone_bundle():
+        pytest.skip("cloning needs the VoiceClone checkpoint; set M5_TTS_MODEL accordingly")
+    assert REF_AUDIO.is_file(), f"missing test asset {REF_AUDIO}"
+
+    wav, sr = sf.read(str(REF_AUDIO), dtype="float32", always_2d=True)
+    omni = Omni(model=MODEL_NAME, deploy_config=STAGE_CONFIG)
+    inputs = _request(
+        "word " * 3000,
+        ref_audio_array=(wav.mean(axis=1).tolist(), int(sr)),
+        ref_text=[REF_TEXT],
+        lang=["English"],
+    )
+    import traceback
+
+    with pytest.raises(Exception) as excinfo:
+        list(omni.generate(inputs, DEFAULT_SAMPLING))
+
+    chain = "".join(traceback.format_exception(excinfo.value))
+    assert "max_sequence_length" in chain or "EngineCore" in str(excinfo.value), chain[-2000:]

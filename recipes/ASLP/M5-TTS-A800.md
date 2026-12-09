@@ -156,15 +156,15 @@ pytest tests/e2e/online_serving/test_m5_tts.py -m "advanced_model and cuda" -q
 
 | Check | Result |
 | --- | --- |
-| `tests/model_executor/models/m5_tts/` (L1 + parity + streaming + CUDA graph) | **46 passed** |
+| `tests/model_executor/models/m5_tts/` (L1 + parity + streaming + CUDA graph) | **51 passed** |
 | `tests/examples/test_tts_streaming_player_ref_text.py` | **3 passed** |
-| offline e2e, CustomVoice | 2 passed, 1 skipped |
-| offline e2e, VoiceClone | 1 passed, 2 skipped |
-| online e2e, CustomVoice | 9 passed, 2 skipped |
-| online e2e, VoiceClone | 7 passed, 4 skipped |
+| offline e2e, CustomVoice | 2 passed, 2 skipped |
+| offline e2e, VoiceClone | 2 passed, 2 skipped |
+| online e2e, CustomVoice | 18 passed, 2 skipped |
+| online e2e, VoiceClone | 7 passed, 13 skipped |
 | LLaMA stacks vs `transformers.LlamaModel` (released weights) | bit-exact, max abs err 0.0 |
 | Frame embedding vs upstream `CSM._embed_tokens` | bit-exact |
-| Codec encode→decode roundtrip | 193,920 samples in and out @ 24 kHz, envelope correlation **0.9964** (hop 240; artifact `codec_roundtrip/`) |
+| Codec encode→decode roundtrip | 193,920 samples in and out @ 24 kHz, envelope correlation **0.9965** (hop 240; artifact `codec_roundtrip/roundtrip.json`) |
 | Same-seed online requests | byte-identical WAV |
 | Whisper-small WER vs the synthesis text (4 canonical pairs) | 0.00 en / 0.00 zh, both sides |
 | `temperature: 0` / unsupported sampling override / `top_k` out of range | 400 with an actionable message |
@@ -176,16 +176,18 @@ comparison script:
 
 | Case | Duration (upstream → ours) | log-mel cosine | log-mel corr |
 | --- | --- | ---: | ---: |
-| greedy English (`top_k: 1`) | 4.30 s → 3.98 s | 0.958 | 0.735 |
-| greedy Chinese (`top_k: 1`) | 6.46 s → 6.22 s | 0.957 | 0.736 |
-| sampled English (`top_k: 10`, seed 42) | 4.38 s → 3.66 s | 0.920 | 0.428 |
-| sampled Chinese (`top_k: 10`, seed 42) | 6.06 s → 5.26 s | 0.906 | 0.462 |
+| English, `top_k: 1` | 4.46 s → 3.98 s | 0.967 | 0.784 |
+| Chinese, `top_k: 1` | 6.06 s → 6.22 s | 0.959 | 0.754 |
+| English, `top_k: 10`, seed 42 | 4.38 s → 3.66 s | 0.920 | 0.428 |
+| Chinese, `top_k: 10`, seed 42 | 6.06 s → 5.26 s | 0.906 | 0.462 |
 
-Greedy decode is deterministic on both sides, so the near-identical spectral
-envelope is a direct correctness signal. The sampled rows differ because the two
-implementations draw from different RNG streams; they are included to show the
-output distribution stays in the same acoustic range, not as an equivalence
-claim.
+Neither implementation is deterministic at top-k 1 because both add Gumbel
+noise, so the near-identical spectral envelope across the `top_k: 1` rows is the
+correctness signal, not sample-level equality. The `top_k: 10` rows differ because
+the two implementations draw from different RNG streams; they are included to show
+the output distribution stays in the same acoustic range, not as an equivalence
+claim. Every number in this table is in `canonical/comparison.json` and
+`wer/wer.json` of the PR evidence packet.
 
 ## Notes
 
@@ -311,22 +313,24 @@ are rejected with 400 rather than dropped.
 
 ## Measured performance
 
-Same image, same GPU, same converted checkpoint, same seed-tts-format prompt set
-(3 Chinese prompts), 3 repetitions per mode, `--request-seed 42`, `top_k: 1`,
-through `vllm-omni bench serve --omni`. Eager and CUDA graph are selected with
-`M5_TTS_DISABLE_CUDA_GRAPH=1` and the default deploy config respectively; both
-were measured back to back on one A800-80GB.
+Same image, same GPU, same converted checkpoint, same prompt set (3 Chinese
+prompts), 3 repetitions per mode, `--request-seed 42`, top-k 1 via
+`extra_params` (a top-level `top_k` is not a request field and is dropped), through
+`vllm-omni bench serve --omni`. Eager and CUDA graph are selected with
+`M5_TTS_DISABLE_CUDA_GRAPH=1` and the default deploy config respectively.
 
 | Metric | eager (n=3) | CUDA graph (n=3) | ratio |
 | --- | ---: | ---: | ---: |
-| `mean_audio_rtf` | 1.024 (0.887-1.156) | **0.279 (0.251-0.319)** | 3.68x |
-| `audio_throughput` (x realtime) | 0.98 (0.86-1.13) | **3.61 (3.09-3.98)** | 3.67x |
-| `mean_audio_ttfp_ms` | 685.3 (576.4-766.2) | **181.9 (162.8-219.1)** | 3.77x |
+| `mean_audio_rtf` | 0.939 (0.904-0.984) | **0.331 (0.283-0.365)** | 2.84x |
+| `audio_throughput` (x realtime) | 1.06 (1.00-1.12) | **3.12 (2.84-3.51)** | 2.94x |
+| `mean_audio_ttfp_ms` | 573.0 (550.9-615.8) | **237.1 (183.9-266.5)** | 2.42x |
 
-End-to-end latency is deliberately not compared: the two paths consume the RNG differently
-(the graph replays a per-frame Gumbel buffer, the eager path draws inside the sampler), so the
-same seed produced 13.46 s of audio on the graph path versus 16.58 s on the eager path. RTF and
-throughput are normalised per second of generated audio and are the only comparable numbers.
+Neither path is deterministic at top-k 1: both samplers add Gumbel noise, and the
+two run different RNG streams, so the same seed produced 52.90 s of audio on the
+graph path and 16.74 s on the eager path. End-to-end latency is therefore not
+compared; RTF and throughput are normalised per second of generated audio and are
+the only comparable numbers here. Depth-code divergence also feeds back into the
+backbone, so per-clip audio is not expected to match between the two paths.
 
 Two caveats worth knowing before quoting these:
 

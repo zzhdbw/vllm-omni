@@ -1352,5 +1352,8 @@ Notes:
   field in the speech request schema, and unknown JSON keys are dropped before
   the adapter runs, so they are **offline-only** for now (see the offline
   example). Extending them to HTTP needs a schema field.
-- Per-request KV cache/RNG/codec state is keyed by request id, so
-  `max_num_seqs: 4` in the deploy config is safe.
+- Per-request KV cache/RNG/codec state is keyed by request id, and
+  `test_concurrent_requests_do_not_cross_talk` checks that four requests in
+  flight reproduce their serial output byte for byte. That is isolation, not a
+  throughput claim: the stage worker still replays one shared depth-graph runner
+  per request, and the recipe's measured table is concurrency 1.

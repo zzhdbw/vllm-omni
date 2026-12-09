@@ -215,12 +215,12 @@ def normalize_text(text: str, *, lang: str | None = None, accent: str | None = N
             from tn.english.normalizer import Normalizer
 
             normalizer = Normalizer()
-    except Exception:
+    except ImportError:
         logger.warning_once("M5-TTS: WeTextProcessing unavailable; skipping text normalisation")
         return text
     try:
         return normalizer.normalize(text)
-    except Exception:
+    except (ValueError, RuntimeError):
         logger.warning_once("M5-TTS: text normalisation failed; using raw text")
         return text
 
@@ -329,14 +329,12 @@ class _M5StreamState:
     """
 
     backbone_cache: Any
-    prompt_frames: int
     code_rows: list[torch.Tensor] = field(default_factory=list)
     n_context: int = 0
     n_generated: int = 0
     decoded_frames: int = 0
     truncated: bool = False
     pending_tail: torch.Tensor | None = None
-    rng: torch.Generator | None = None
 
 
 class M5TTSForGeneration(nn.Module):
@@ -604,12 +602,11 @@ class M5TTSForGeneration(nn.Module):
         frames, mask, _n_text, ref_codes = self._build_prompt(info, text)
 
         max_seq = self.config.max_sequence_length
-        prompt_truncated = frames.shape[0] >= max_seq
-        if prompt_truncated:
-            n_ref_rows = 0 if ref_codes is None else int(ref_codes.shape[0]) - 1
-            allowed_text = max(1, max_seq - 1 - n_ref_rows)
-            frames = frames[:allowed_text]
-            mask = mask[:allowed_text]
+        if frames.shape[0] >= max_seq:
+            raise ValueError(
+                f"M5-TTS prompt is {frames.shape[0]} frames, exceeding max_sequence_length={max_seq}; "
+                "shorten the input or the reference transcript"
+            )
 
         network = self.network
         with torch.inference_mode():
@@ -623,12 +620,7 @@ class M5TTSForGeneration(nn.Module):
             )
             last_h = hidden[-1]
 
-            state = _M5StreamState(
-                backbone_cache=cache,
-                prompt_frames=int(frames.shape[0]),
-                rng=rng,
-                truncated=prompt_truncated,
-            )
+            state = _M5StreamState(backbone_cache=cache)
             if ref_codes is not None:
                 state.code_rows = list(ref_codes.unbind(0))
                 state.n_context = len(state.code_rows)

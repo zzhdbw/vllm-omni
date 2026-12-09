@@ -307,8 +307,6 @@ class M5TTSAdapter(ARTTSAdapter):
         if not sampling_params_list:
             return sampling_params_list
 
-        import copy
-
         overrides: dict[str, object] = {}
         extra = request.extra_params or {}
         temperature = request.temperature if request.temperature is not None else extra.get("temperature")
@@ -319,11 +317,10 @@ class M5TTSAdapter(ARTTSAdapter):
         if not overrides:
             return sampling_params_list
 
-        sampling_params_list = copy.deepcopy(sampling_params_list)
-        stage0 = sampling_params_list[0]
-        for key, value in overrides.items():
-            setattr(stage0, key, value)
-        return sampling_params_list
+        import msgspec
+
+        stage0 = msgspec.structs.replace(sampling_params_list[0], **overrides)
+        return [stage0, *sampling_params_list[1:]]
 
 
 __all__ = ["M5TTSAdapter"]
