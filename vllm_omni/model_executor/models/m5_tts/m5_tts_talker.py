@@ -16,9 +16,9 @@ Per-step protocol:
    state whose logits are codebook 0 for frame ``k + 1``.
 4. The frame is emitted under ``codes.audio`` for the codec stage.
 
-Every tensor carries a batch dimension, so N co-scheduled requests share one
-backbone call and one 15-step depth loop; the fused kernels and the depth CUDA
-graph are batch-shaped for exactly this.
+All rows that are completing a frame in the same call share **one** depth decode
+and **one** sampler launch; the backbone step is still per row because its KV
+cache is per request.
 """
 
 from __future__ import annotations
@@ -38,13 +38,14 @@ _DEFAULT_TEMPERATURE = 0.9
 class _TalkerState:
     """Everything one request owns between two engine steps."""
 
-    __slots__ = ("cache", "hidden", "codes", "n_frames")
+    __slots__ = ("cache", "hidden", "codes", "n_frames", "rng")
 
     def __init__(self, cache) -> None:
         self.cache = cache
         self.hidden: torch.Tensor | None = None
         self.codes: torch.Tensor | None = None
         self.n_frames = 0
+        self.rng: torch.Generator | None = None
 
 
 class M5TTSTalkerForConditionalGeneration(nn.Module):
@@ -88,11 +89,13 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
         runtime_additional_information: list[dict] | None = None,
         **kwargs,
     ):
-        """Prefill a prompt block, or complete one frame and advance the backbone."""
+        """Prefill a prompt block, or complete one frame per row and advance the backbone."""
         infos = runtime_additional_information or [{}]
         device = self.network.text_embeddings.weight.device
-        hidden_rows: list[torch.Tensor] = []
-        frames: list[torch.Tensor] = []
+        n_cb = int(self.config.audio_num_codebooks)
+        hidden_rows: list[torch.Tensor | None] = []
+        frames: list[torch.Tensor | None] = []
+        pending: list[tuple[int, _TalkerState, int, dict]] = []
 
         for index, info in enumerate(infos):
             req_id = str(info.get("req_id") or info.get("_omni_req_id") or index)
@@ -100,16 +103,24 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
             tokens = input_ids[index].reshape(-1).to(device)
             if state.hidden is None:
                 hidden_rows.append(self._prefill(state, tokens))
-                frames.append(torch.zeros(int(self.config.audio_num_codebooks), dtype=torch.long, device=device))
+                frames.append(None)
                 continue
-            c0 = int(tokens[-1].item())
-            frame, hidden = self._advance(state, c0, info)
-            hidden_rows.append(hidden)
-            frames.append(frame)
+            hidden_rows.append(None)
+            frames.append(None)
+            pending.append((index, state, int(tokens[-1].item()), info))
+
+        if pending:
+            batched = self._complete_frames([item[1] for item in pending], [item[2] for item in pending], pending[0][3])
+            for row, (index, state, _c0, _info) in enumerate(pending):
+                frame = batched[row]
+                frames[index] = frame
+                hidden_rows[index] = self._advance_backbone(state, frame)
 
         return {
-            "hidden_states": torch.stack(hidden_rows),
-            "codes.audio": torch.stack(frames),
+            "hidden_states": torch.stack([h for h in hidden_rows if h is not None]),
+            "codes.audio": torch.stack(
+                [f if f is not None else torch.zeros(n_cb, dtype=torch.long, device=device) for f in frames]
+            ),
         }
 
     def compute_logits(self, hidden_states, sampling_metadata=None) -> torch.Tensor:
@@ -132,30 +143,56 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
         state.hidden = hidden
         return hidden
 
-    def _advance(self, state: _TalkerState, c0: int, info: dict) -> tuple[torch.Tensor, torch.Tensor]:
-        """Complete frame ``k`` from ``c0``, then advance the backbone one position.
-
-        ``decode_frame_depth`` returns ids in upstream's ``codec_id + 1``
-        convention; the shift down to ``0..2047`` matches ``predict_frame`` and is
-        what the codec stage consumes.
-        """
-        device = state.hidden.device
-        n_cb = int(self.config.audio_num_codebooks)
+    def _sampling(self, info: dict) -> tuple[int, float]:
         raw_top_k = info.get("top_k")
         top_k = int(raw_top_k[0] if isinstance(raw_top_k, list) else raw_top_k or _DEFAULT_TOP_K)
         raw_temp = info.get("temperature")
         temperature = float(raw_temp[0] if isinstance(raw_temp, list) else raw_temp or _DEFAULT_TEMPERATURE)
         if not math.isfinite(temperature) or temperature <= 0:
             raise ValueError(f"temperature must be positive and finite, got {temperature}")
+        return top_k, temperature
 
-        c0_tensor = torch.tensor(c0, dtype=torch.long, device=device)
-        frame = self.network.decode_frame_depth(
-            state.hidden, c0_tensor, top_k=top_k, temperature=temperature, generator=None
-        )
-        frame = (frame - 1).clamp_(min=0, max=2047)
-        state.codes = frame
-        state.n_frames += 1
+    def _noise_for(self, states: list[_TalkerState], info: dict, device: torch.device) -> torch.Tensor:
+        """One Gumbel draw per row so each request keeps its own RNG stream."""
+        n_cb = int(self.config.audio_num_codebooks)
+        vocab = int(self.config.audio_vocab_size)
+        seed = info.get("seed")
+        seed = int(seed[0] if isinstance(seed, list) else seed) if seed is not None else None
+        noise = torch.empty(len(states), n_cb, vocab, device=device, dtype=torch.float32)
+        for row, state in enumerate(states):
+            if seed is not None and state.rng is None:
+                state.rng = torch.Generator(device=device)
+                state.rng.manual_seed(seed + row)
+            noise[row] = torch.randn(vocab, device=device, generator=state.rng)
+        return noise
 
+    def _complete_frames(self, states: list[_TalkerState], c0s: list[int], info: dict) -> torch.Tensor:
+        """One batched depth decode for every row that completes a frame now."""
+        device = states[0].hidden.device
+        top_k, temperature = self._sampling(info)
+        last_h = torch.stack([state.hidden for state in states])
+        c0 = torch.tensor(c0s, dtype=torch.long, device=device)
+        if len(states) == 1:
+            # One request: keep the original single-row path so its numerics are
+            # unchanged, and skip the batch kernel's setup cost.
+            frames = self.network.decode_frame_depth(
+                last_h[0], c0[0], top_k=top_k, temperature=temperature, generator=states[0].rng
+            ).unsqueeze(0)
+        else:
+            noise = self._noise_for(states, info, device)
+            frames = self.network.decode_frame_depth_batched(
+                last_h, c0, top_k=top_k, temperature=temperature, noise=noise
+            )
+        frames = (frames - 1).clamp_(min=0, max=2047)
+        for state, frame in zip(states, frames):
+            state.codes = frame
+            state.n_frames += 1
+        return frames
+
+    def _advance_backbone(self, state: _TalkerState, frame: torch.Tensor) -> torch.Tensor:
+        """Embed one frame and step the backbone; per row, its cache is per request."""
+        device = frame.device
+        n_cb = int(self.config.audio_num_codebooks)
         inputs = (frame + 1).unsqueeze(0)
         audio_mask = torch.ones(1, n_cb, dtype=torch.bool, device=device)
         embeds = self.network.embed_frames(
@@ -166,4 +203,4 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
         )
         hidden = self.network.backbone(embeds, state.cache, torch.tensor([state.cache.length], device=device))[-1]
         state.hidden = hidden
-        return frame, hidden
+        return hidden
