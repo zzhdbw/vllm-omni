@@ -221,8 +221,19 @@ class M5Attention(nn.Module):
             k = apply_rope(self.k_proj(x).view(t, self.num_kv_heads, self.head_dim), cos, sin)
             v = self.v_proj(x).view(t, self.num_kv_heads, self.head_dim)
         k_all, v_all = cache.append(k, v)
-        length = k_all.shape[0]
 
+        if use_fused:
+            attn = fused.decode_attention(
+                q,
+                k_all,
+                v_all,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+            )
+            return self.o_proj(attn.reshape(t, -1))
+
+        length = k_all.shape[0]
         if self.num_groups > 1:
             k_all = k_all.repeat_interleave(self.num_groups, dim=1)
             v_all = v_all.repeat_interleave(self.num_groups, dim=1)

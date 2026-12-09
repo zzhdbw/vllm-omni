@@ -157,6 +157,104 @@ if _HAS_TRITON:
         tl.store(OUT, code.to(tl.int64))
 
 
+if _HAS_TRITON:
+
+    @triton.jit
+    def _decode_attn_kernel(
+        Q,
+        K,
+        V,
+        OUT,
+        length,
+        n_heads: tl.constexpr,
+        n_kv_heads: tl.constexpr,
+        head_dim: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        head = tl.program_id(0)
+        group = n_heads // n_kv_heads
+        kv_head = head // group
+        d = tl.arange(0, BLOCK_D)
+        d_mask = d < head_dim
+        q = tl.load(Q + head * head_dim + d, mask=d_mask, other=0.0).to(tl.float32)
+
+        l = tl.arange(0, BLOCK_L)
+        l_mask = l < length
+        kv_offset = l[:, None] * (n_kv_heads * head_dim) + kv_head * head_dim + d[None, :]
+        kv_mask = l_mask[:, None] & d_mask[None, :]
+        k = tl.load(K + kv_offset, mask=kv_mask, other=0.0).to(tl.float32)
+        v = tl.load(V + kv_offset, mask=kv_mask, other=0.0).to(tl.float32)
+
+        scores = tl.sum(k * q[None, :], axis=1) * (1.0 / tl.sqrt(float(head_dim)))
+        scores = tl.where(l_mask, scores, float("-inf"))
+        weights = tl.exp(scores - tl.max(scores))
+        denom = tl.sum(weights)
+        out = tl.sum(weights[:, None] * v, axis=0) / denom
+        tl.store(OUT + head * head_dim + d, out.to(OUT.dtype.element_ty), mask=d_mask)
+
+
+def decode_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> torch.Tensor:
+    """Single-token attention over the whole cached prefix, in one launch.
+
+    The decode step runs one query row against at most a few dozen cached keys.
+    SDPA still pays a fixed cost per call, and the grouped-query path expanded
+    K/V with ``repeat_interleave`` first -- two copies per layer per frame. This
+    kernel indexes the KV head directly, so neither is needed.
+    """
+    length = k.shape[0]
+    if not fused_kernels_available(q.device) or q.shape[0] != 1:
+        return _sdpa_fallback(q, k, v, num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim)
+
+    out = torch.empty(1, num_heads, head_dim, device=q.device, dtype=q.dtype)
+    _decode_attn_kernel[(num_heads,)](
+        q.reshape(-1),
+        k,
+        v,
+        out.reshape(-1),
+        length,
+        n_heads=num_heads,
+        n_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        BLOCK_L=triton.next_power_of_2(max(length, 1)),
+        BLOCK_D=triton.next_power_of_2(head_dim),
+    )
+    return out
+
+
+def _sdpa_fallback(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> torch.Tensor:
+    groups = num_heads // num_kv_heads
+    if groups > 1:
+        k = k.repeat_interleave(groups, dim=1)
+        v = v.repeat_interleave(groups, dim=1)
+    qh = q.transpose(0, 1).unsqueeze(0)
+    kh = k.transpose(0, 1).unsqueeze(0)
+    vh = v.transpose(0, 1).unsqueeze(0)
+    mask = None
+    if q.shape[0] > 1:
+        query_pos = torch.arange(k.shape[0] - q.shape[0], k.shape[0], device=q.device)
+        key_pos = torch.arange(k.shape[0], device=q.device)
+        mask = (key_pos[None, :] <= query_pos[:, None])[None, None]
+    out = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=mask)
+    return out.transpose(1, 2).reshape(q.shape[0], num_heads, head_dim)
+
+
 def sample_top_k_gumbel(
     logits: torch.Tensor,
     noise: torch.Tensor,
@@ -329,6 +427,7 @@ __all__ = [
     "add_rms_norm",
     "apply_rope",
     "apply_rope_slice",
+    "decode_attention",
     "fused_kernels_available",
     "rms_norm",
     "sample_top_k_gumbel",

@@ -360,16 +360,17 @@ concatenated at load time:
 | Q/K/V projections | 3 GEMVs | 1 (concatenated weight) |
 | Gate/up projections | 2 GEMVs | 1 (concatenated weight) |
 | Top-k threshold + Gumbel-max | `torch.topk` + `masked_fill` + `argmax` (3 kernels, ~32 us) | 1 (`_topk_gumbel_kernel`, ~10 us) |
+| Decode attention | SDPA over `repeat_interleave`-expanded K/V (~8.3 us + 2 copies) | 1 (`_decode_attn_kernel`, ~3.0 us) |
 
 Measured on one A800-80GB, one 80 ms frame of the depth decoder, CUDA graph
 replay:
 
 | Metric | torch path | fused path | change |
 | --- | ---: | ---: | ---: |
-| kernel launches per frame | 3705 | **1495** | -60% |
-| GPU time per frame | 12.72 ms | **4.46 ms** | 2.85x |
+| kernel launches per frame | 3705 | **1355** | -63% |
+| GPU time per frame | 12.72 ms | **3.94 ms** | 3.23x |
 | graph replay per frame | 13.93 ms | **4.35 ms** | 3.20x |
-| end-to-end streaming RTF (seed 42, 3 runs) | 0.316-0.398 | **0.239** | 1.3-1.7x |
+| end-to-end streaming RTF (seed 42, 3 runs) | 0.32-0.53 | **0.24-0.40** | 1.3x |
 
 The end-to-end gain is smaller than the kernel-count gain because the codec
 decode, the scheduler and the HTTP path do not shrink with it. A Triton
@@ -383,6 +384,10 @@ keeps the torch path, which is the bit-exact reference against transformers;
 `test_fused_kernels_match_the_torch_path` covers the fused path on GPU.
 `M5_TTS_FUSED_KERNELS=0` restores the torch path (it is also the fallback when
 Triton or CUDA is unavailable).
+
+These figures were taken on a shared A800 whose utilisation moved between runs,
+so the end-to-end RTF ranges overlap across rounds; the on/off ratio from a
+single back-to-back run and the per-kernel GPU times are the stable numbers.
 
 ## CUDA graph acceleration
 
