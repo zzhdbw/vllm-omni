@@ -183,8 +183,12 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
         """Codebook-0 logits for the next frame."""
         if isinstance(hidden_states, OmniOutput):
             hidden_states = hidden_states.text_hidden_states
-        weight_dtype = self.network.codebook0_head.weight.dtype
-        return self.network.codebook0_head(hidden_states.to(weight_dtype))
+        # Codebook-0 logits are one tiny GEMM per step; running it in float32 keeps
+        # the sampler's ties out of bf16 rounding and avoids a bf16 cuBLAS path that
+        # fails on this shape.
+        flat = hidden_states.reshape(-1, hidden_states.shape[-1]).float().contiguous()
+        weight = self.network.codebook0_head.weight.float()
+        return torch.nn.functional.linear(flat, weight)
 
     # -- internals ------------------------------------------------------
     def _prefill(self, state: _TalkerState, tokens: torch.Tensor) -> torch.Tensor:
