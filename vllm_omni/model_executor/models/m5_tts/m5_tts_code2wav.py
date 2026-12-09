@@ -82,6 +82,10 @@ class M5TTSCode2Wav(nn.Module):
                 CUDAGraphDecoderWrapper,
             )
 
+            # Capture on a quiet device: a previous capture's pool left behind by
+            # another component can otherwise hand the graph recycled memory.
+            torch.accelerator.synchronize()
+            torch.accelerator.empty_cache()
             max_window = _DEFAULT_CHUNK_FRAMES + _DEFAULT_LEFT_CONTEXT_FRAMES
             wrapper = CUDAGraphDecoderWrapper(
                 self.codec.model.decoder,
@@ -90,6 +94,7 @@ class M5TTSCode2Wav(nn.Module):
                 enabled=True,
             )
             wrapper.warmup(self._device)
+            torch.accelerator.synchronize()
             return wrapper
         except Exception:  # pragma: no cover - optional acceleration
             return None

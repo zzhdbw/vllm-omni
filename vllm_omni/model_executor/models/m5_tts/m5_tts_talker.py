@@ -164,8 +164,6 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
             torch.zeros(1, dtype=torch.long, device=device),
             torch.zeros(1, dtype=torch.bool, device=device),
         )
-        hidden = self.network.backbone(
-            embeds, state.cache, torch.tensor([state.cache.length], device=device)
-        )[-1]
+        hidden = self.network.backbone(embeds, state.cache, torch.tensor([state.cache.length], device=device))[-1]
         state.hidden = hidden
         return frame, hidden

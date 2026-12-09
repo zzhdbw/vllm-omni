@@ -28,9 +28,7 @@ def test_batched_sampler_matches_per_row_kernel() -> None:
         noise = torch.randn(rows, vocab, device="cuda", dtype=torch.float32)
         for k in (1, 2, 10, 50):
             batched = fused.sample_top_k_gumbel_batched(logits, noise, top_k=k)
-            per_row = torch.stack(
-                [fused.sample_top_k_gumbel(logits[row], noise[row], top_k=k) for row in range(rows)]
-            )
+            per_row = torch.stack([fused.sample_top_k_gumbel(logits[row], noise[row], top_k=k) for row in range(rows)])
             assert torch.equal(batched, per_row), f"top_k={k}: {batched.tolist()} vs {per_row.tolist()}"
 
 

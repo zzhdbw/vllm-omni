@@ -42,9 +42,7 @@ def test_talker_matches_the_self_driving_loop() -> None:
 
     reference = M5TTSNetwork(cfg).to(device=device, dtype=torch.bfloat16).eval()
     weights = load_file(str(bundle / "model.safetensors"))
-    reference.load_state_dict(
-        {k: v for k, v in weights.items() if not k.startswith("tokenizer.")}, strict=False
-    )
+    reference.load_state_dict({k: v for k, v in weights.items() if not k.startswith("tokenizer.")}, strict=False)
     talker = M5TTSTalkerForConditionalGeneration(config=cfg).to(device=device, dtype=torch.bfloat16).eval()
     talker.network.load_state_dict(reference.state_dict(), strict=True)
 
@@ -96,9 +94,7 @@ def test_talker_matches_the_self_driving_loop() -> None:
         last_h = reference.backbone(embeds, cache, torch.arange(10, device=device))[-1]
         with torch.inference_mode():
             for step in range(_FRAMES):
-                frame = reference.predict_frame(
-                    last_h, top_k=1, temperature=0.9, generator=None, forbid_eos=True
-                )
+                frame = reference.predict_frame(last_h, top_k=1, temperature=0.9, generator=None, forbid_eos=True)
                 assert frame is not None, "reference loop emitted EOS before the test window"
                 inputs = (frame + 1).unsqueeze(0)
                 in_mask = torch.ones(1, n_cb, dtype=torch.bool, device=device)
@@ -132,8 +128,6 @@ def test_talker_matches_the_self_driving_loop() -> None:
                 )
                 torch.testing.assert_close(out["codes.audio"][0], frame_ref, rtol=0, atol=0)
                 if index + 1 < len(recorded):
-                    torch.testing.assert_close(
-                        out["hidden_states"][0], recorded[index + 1][0], rtol=0, atol=0
-                    )
+                    torch.testing.assert_close(out["hidden_states"][0], recorded[index + 1][0], rtol=0, atol=0)
     finally:
         net_mod.sample_top_k = original_sample
