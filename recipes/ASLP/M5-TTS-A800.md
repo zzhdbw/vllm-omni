@@ -385,9 +385,28 @@ keeps the torch path, which is the bit-exact reference against transformers;
 `M5_TTS_FUSED_KERNELS=0` restores the torch path (it is also the fallback when
 Triton or CUDA is unavailable).
 
-These figures were taken on a shared A800 whose utilisation moved between runs,
-so the end-to-end RTF ranges overlap across rounds; the on/off ratio from a
-single back-to-back run and the per-kernel GPU times are the stable numbers.
+Taken on an idle A800-80GB. The decode loop shrinks 3.2x, but end-to-end
+streaming RTF only moves 0.301 -> 0.255 (1.18x): at that point a frame's 20.4 ms
+is ~3.7 ms depth decoder, ~1.9 ms codec, the backbone call, and the rest is the
+stage/HTTP orchestration around one 80 ms frame. Further kernel fusion has little
+left to win here -- the next lever is the per-frame orchestration, not the math.
+
+### Codec chunk size is a latency/throughput trade-off
+
+The codec re-decodes a 32-frame left-context window with every chunk, so a small
+chunk repeats work. Measured decode cost for 101 frames on one A800-80GB:
+
+| `codec_chunk_frames` | decode cost per frame | time to first audio |
+| ---: | ---: | ---: |
+| 8 (default) | 1.89 ms | ~180 ms |
+| 16 | 1.08 ms | ~320 ms |
+| 24 | 0.80 ms | ~480 ms |
+| 32 | 0.69 ms | ~640 ms |
+
+The default stays at 8 because the first chunk must finish generating before any
+audio is audible: that chunk size *is* the time-to-first-audio floor. Offline
+callers can raise it per request through `additional_information`
+(`codec_chunk_frames`), trading first-audio latency for throughput.
 
 ## CUDA graph acceleration
 
