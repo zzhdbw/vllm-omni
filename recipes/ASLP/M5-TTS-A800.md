@@ -311,25 +311,22 @@ are rejected with 400 rather than dropped.
 
 ## Measured performance
 
-Same image, same GPU, same converted checkpoint, same seed-tts-format prompt
-set (3 Chinese prompts), 3 repetitions per mode, `benchmarks/tts/bench_tts.py
---task default_voice --locale zh --num-prompts 3 --num-warmups 1
---concurrency 1`. Eager and CUDA graph are selected with
+Same image, same GPU, same converted checkpoint, same seed-tts-format prompt set
+(3 Chinese prompts), 3 repetitions per mode, `--request-seed 42`, `top_k: 1`,
+through `vllm-omni bench serve --omni`. Eager and CUDA graph are selected with
 `M5_TTS_DISABLE_CUDA_GRAPH=1` and the default deploy config respectively; both
-were measured back to back on an otherwise idle A800-80GB.
+were measured back to back on one A800-80GB.
 
 | Metric | eager (n=3) | CUDA graph (n=3) | ratio |
 | --- | ---: | ---: | ---: |
-| `mean_audio_rtf` (mean, min-max) | 0.835 (0.776-0.897) | **0.250 (0.240-0.265)** | 3.34x faster |
-| `mean_audio_ttfp_ms` | 511 (484-558) | **163 (150-177)** | 3.13x lower |
-| `audio_throughput` (x realtime) | 1.20 (1.12-1.28) | **4.00 (3.73-4.17)** | 3.33x |
-| `mean_e2el_ms` | 4607 (4303-4915) | **1123 (1076-1203)** | 4.10x lower |
-| Process start to `/health` 200 | 54.1 s (50.0-60.4) | 55.9 s (54.1-58.4) | graph +1.8 s |
-| GPU memory in use while serving | 1791 MiB | 1910 MiB | +119 MiB for the graphs |
+| `mean_audio_rtf` | 1.024 (0.887-1.156) | **0.279 (0.251-0.319)** | 3.68x |
+| `audio_throughput` (x realtime) | 0.98 (0.86-1.13) | **3.61 (3.09-3.98)** | 3.67x |
+| `mean_audio_ttfp_ms` | 685.3 (576.4-766.2) | **181.9 (162.8-219.1)** | 3.77x |
 
-At concurrency 1 the graph path synthesises ~4x faster than real time with
-~163 ms to first audio; the eager path is still faster than real time (RTF 0.84)
-but its per-frame Python dispatch dominates.
+End-to-end latency is deliberately not compared: the two paths consume the RNG differently
+(the graph replays a per-frame Gumbel buffer, the eager path draws inside the sampler), so the
+same seed produced 13.46 s of audio on the graph path versus 16.58 s on the eager path. RTF and
+throughput are normalised per second of generated audio and are the only comparable numbers.
 
 Two caveats worth knowing before quoting these:
 
