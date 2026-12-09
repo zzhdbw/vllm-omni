@@ -134,7 +134,7 @@ def test_talker_matches_the_self_driving_loop() -> None:
                 input_ids=prompt_ids.unsqueeze(0),
                 runtime_additional_information=[{"req_id": "cmp"}],
             )
-            torch.testing.assert_close(out["hidden_states"][0], recorded[0][0], rtol=0, atol=0)
+            torch.testing.assert_close(out.text_hidden_states[0], recorded[0][0], rtol=0, atol=0)
 
             for index, (_h_ref, frame_ref) in enumerate(recorded):
                 out = talker.forward(
@@ -145,11 +145,11 @@ def test_talker_matches_the_self_driving_loop() -> None:
                 # fused decode kernel, so a codebook sitting on an exact bf16 tie can
                 # argmax to its neighbour. Allow that single flip; the state-machine
                 # guarantee is the hidden state, checked with a tight tolerance.
-                mismatches = int((out["codes.audio"][0] != frame_ref).sum().item())
+                mismatches = int((out.multimodal_outputs["codes"]["audio"][0] != frame_ref).sum().item())
                 assert mismatches <= 1, f"frame {index}: {mismatches}/16 codebooks differ from the reference"
-                torch.testing.assert_close(out["codes.audio"][0][0], frame_ref[0], rtol=0, atol=0)
+                torch.testing.assert_close(out.multimodal_outputs["codes"]["audio"][0][0], frame_ref[0], rtol=0, atol=0)
                 if index + 1 < len(recorded):
-                    torch.testing.assert_close(out["hidden_states"][0], recorded[index + 1][0], rtol=0.05, atol=0.05)
+                    torch.testing.assert_close(out.text_hidden_states[0], recorded[index + 1][0], rtol=0.05, atol=0.05)
     finally:
         fused_mod.sample_top_k_gumbel_batched = original_batched
         net_mod.sample_top_k = original_sample

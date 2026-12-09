@@ -29,6 +29,8 @@ import math
 import torch
 import torch.nn as nn
 
+from vllm_omni.model_executor.models.output_templates import OmniOutput
+
 from .configuration_m5_tts import M5TTSConfig
 from .m5_tts_network import M5TTSNetwork
 
@@ -119,26 +121,30 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
                 frames[index] = frame
                 hidden_rows[index] = self._advance_backbone(state, frame)
 
-        return {
-            "hidden_states": torch.stack([h for h in hidden_rows if h is not None]),
-            "codes.audio": torch.stack(
-                [f if f is not None else torch.zeros(n_cb, dtype=torch.long, device=device) for f in frames]
-            ),
-        }
+        hidden = torch.stack([h for h in hidden_rows if h is not None])
+        codes = torch.stack(
+            [f if f is not None else torch.zeros(n_cb, dtype=torch.long, device=device) for f in frames]
+        )
+        return OmniOutput(text_hidden_states=hidden, multimodal_outputs={"codes": {"audio": codes}})
 
     def load_weights(self, weights):
-        """Map the released checkpoint onto ``network``; the codec ships separately."""
-        params = dict(self.network.named_parameters())
-        params.update(dict(self.network.named_buffers()))
+        """Map the released checkpoint onto this module's ``network.*`` tensors.
+
+        The checkpoint names its tensors ``backbone.*`` / ``decoder.*`` while they
+        live under ``self.network``, so each entry is matched against this module's
+        parameter names (and its bare form). The caller checks the returned set
+        against ``self.named_parameters()``, which is why the prefixed names are
+        what gets reported back.
+        """
+        params = dict(self.named_parameters())
+        params.update(dict(self.named_buffers()))
         loaded: dict[str, torch.Tensor] = {}
         unmatched: set[str] = set()
         for name, tensor in weights:
             if name.startswith("tokenizer."):
                 continue
-            candidates = [name, f"network.{name}"]
-            # The loader may hand us a prefixed name (e.g. "talker.backbone....");
-            # strip leading components until one matches a parameter.
             parts = name.split(".")
+            candidates = [name, f"network.{name}"]
             candidates.extend(".".join(parts[index:]) for index in range(1, len(parts)))
             candidates.extend(f"network.{'.'.join(parts[index:])}" for index in range(1, len(parts)))
             key = next((candidate for candidate in candidates if candidate in params), None)
@@ -147,13 +153,16 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
             else:
                 loaded[key] = tensor
         if unmatched:
-            logger.info(
+            logger.warning(
                 "M5-TTS talker: %d checkpoint entries matched no parameter, e.g. %s",
                 len(unmatched),
                 sorted(unmatched)[:3],
             )
-        self.network.load_state_dict(loaded, strict=False)
-        return set(loaded)
+        self.network.load_state_dict({name[len("network.") :]: tensor for name, tensor in loaded.items()}, strict=False)
+        # Rotary inverse frequencies and the codebook offset table are derived while
+        # the modules are built, so no checkpoint carries them.
+        derived = {name for name in params if name.split(".")[-1].startswith("_")}
+        return set(loaded) | derived
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Part of vLLM's model protocol: text ids -> the backbone's embedding width."""
@@ -161,8 +170,8 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
 
     def compute_logits(self, hidden_states, sampling_metadata=None) -> torch.Tensor:
         """Codebook-0 logits for the next frame."""
-        if isinstance(hidden_states, dict):
-            hidden_states = hidden_states.get("hidden_states")
+        if isinstance(hidden_states, OmniOutput):
+            hidden_states = hidden_states.text_hidden_states
         weight_dtype = self.network.codebook0_head.weight.dtype
         return self.network.codebook0_head(hidden_states.to(weight_dtype))
 

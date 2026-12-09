@@ -54,7 +54,7 @@ def test_talker_load_weights_covers_every_parameter() -> None:
     checkpoint = load_file(str(bundle / "model.safetensors"))
     loaded = talker.load_weights(list(checkpoint.items()))
 
-    params = set(dict(talker.network.named_parameters())) | set(dict(talker.network.named_buffers()))
+    params = set(dict(talker.named_parameters())) | set(dict(talker.named_buffers()))
     # Derived buffers (rotary inverse frequencies, codebook offsets) are computed at
     # build time and are not part of the checkpoint.
     params = {name for name in params if not name.split(".")[-1].startswith("_")}

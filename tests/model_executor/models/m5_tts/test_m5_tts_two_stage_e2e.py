@@ -71,15 +71,15 @@ def test_two_stages_compose_into_audio(monkeypatch) -> None:
     with torch.inference_mode():
         out = talker.forward(input_ids=prompt.unsqueeze(0), runtime_additional_information=infos)
         frames = []
-        hidden = out["hidden_states"]
+        hidden = out.text_hidden_states
         for _ in range(_STEPS):
             c0 = int(torch.argmax(talker.compute_logits(hidden)[0]))
             out = talker.forward(input_ids=torch.tensor([[c0]], device=device), runtime_additional_information=infos)
-            frame = out["codes.audio"][0]
+            frame = out.multimodal_outputs["codes"]["audio"][0]
             if not bool(frame.any()):
                 break  # end-of-speech frame; the engine stops here too
             frames.append(frame.clone())
-            hidden = out["hidden_states"]
+            hidden = out.text_hidden_states
 
         code_matrix = torch.stack(frames)
         assert code_matrix.ndim == 2 and code_matrix.shape[1] == n_cb

@@ -44,7 +44,7 @@ def _run_pair(network, prompt_a, prompt_b, c0_a, c0_b, device):
                 input_ids=torch.tensor([[c0_a[step]], [c0_b[step]]], device=device),
                 runtime_additional_information=infos,
             )
-            frames.append(out["codes.audio"][0].clone())
+            frames.append(out.multimodal_outputs["codes"]["audio"][0].clone())
     return torch.stack(frames)
 
 
