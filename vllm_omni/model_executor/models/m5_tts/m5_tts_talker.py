@@ -23,6 +23,7 @@ cache is per request.
 
 from __future__ import annotations
 
+import logging
 import math
 
 import torch
@@ -30,6 +31,8 @@ import torch.nn as nn
 
 from .configuration_m5_tts import M5TTSConfig
 from .m5_tts_network import M5TTSNetwork
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_TOP_K = 10
 _DEFAULT_TEMPERATURE = 0.9
@@ -122,6 +125,39 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
                 [f if f is not None else torch.zeros(n_cb, dtype=torch.long, device=device) for f in frames]
             ),
         }
+
+    def load_weights(self, weights):
+        """Map the released checkpoint onto ``network``; the codec ships separately."""
+        params = dict(self.network.named_parameters())
+        params.update(dict(self.network.named_buffers()))
+        loaded: dict[str, torch.Tensor] = {}
+        unmatched: set[str] = set()
+        for name, tensor in weights:
+            if name.startswith("tokenizer."):
+                continue
+            candidates = [name, f"network.{name}"]
+            # The loader may hand us a prefixed name (e.g. "talker.backbone....");
+            # strip leading components until one matches a parameter.
+            parts = name.split(".")
+            candidates.extend(".".join(parts[index:]) for index in range(1, len(parts)))
+            candidates.extend(f"network.{'.'.join(parts[index:])}" for index in range(1, len(parts)))
+            key = next((candidate for candidate in candidates if candidate in params), None)
+            if key is None:
+                unmatched.add(name)
+            else:
+                loaded[key] = tensor
+        if unmatched:
+            logger.info(
+                "M5-TTS talker: %d checkpoint entries matched no parameter, e.g. %s",
+                len(unmatched),
+                sorted(unmatched)[:3],
+            )
+        self.network.load_state_dict(loaded, strict=False)
+        return set(loaded)
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Part of vLLM's model protocol: text ids -> the backbone's embedding width."""
+        return self.network.text_embeddings(input_ids)
 
     def compute_logits(self, hidden_states, sampling_metadata=None) -> torch.Tensor:
         """Codebook-0 logits for the next frame."""

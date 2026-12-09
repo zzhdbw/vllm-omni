@@ -134,6 +134,19 @@ class M5TTSCode2Wav(nn.Module):
         state.decoded_frames = end
         return audio
 
+    def load_weights(self, weights):
+        """The codec is built and loaded in ``__init__``; consume nothing here."""
+        del weights
+        return set(self.state_dict().keys())
+
+    def compute_logits(self, hidden_states=None, sampling_metadata=None):
+        """vLLM model protocol; this stage samples nothing."""
+        return None
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """vLLM model protocol; this stage takes its content from the payload."""
+        return torch.zeros((*input_ids.shape, 1), device=input_ids.device, dtype=torch.float32)
+
     @torch.inference_mode()
     def forward(
         self,

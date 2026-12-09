@@ -59,9 +59,7 @@ def test_two_stages_compose_into_audio(monkeypatch) -> None:
 
     # Fixed prompt so the frame sequence is identical on every run; a random one
     # can make the talker emit an all-zero (end-of-speech) frame straight away.
-    prompt = torch.tensor(
-        [9707, 1879, 11, 2231, 1833, 13, 449, 497, 220, 16, 15, 2395], device=device
-    )
+    prompt = torch.tensor([9707, 1879, 11, 2231, 1833, 13, 449, 497, 220, 16, 15, 2395], device=device)
     infos = [{"req_id": "e2e", "seed": 11, "top_k": 1}]
 
     with torch.inference_mode():
