@@ -127,7 +127,8 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
         """Codebook-0 logits for the next frame."""
         if isinstance(hidden_states, dict):
             hidden_states = hidden_states.get("hidden_states")
-        return self.network.codebook0_head(hidden_states.float())
+        weight_dtype = self.network.codebook0_head.weight.dtype
+        return self.network.codebook0_head(hidden_states.to(weight_dtype))
 
     # -- internals ------------------------------------------------------
     def _prefill(self, state: _TalkerState, tokens: torch.Tensor) -> torch.Tensor:

@@ -14,6 +14,8 @@ window length the chunker can produce.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn as nn
 
@@ -77,6 +79,8 @@ class M5TTSCode2Wav(nn.Module):
     # -- setup ---------------------------------------------------------
     def _build_codec_graph(self):
         """Capture the decoder for every window the chunker can emit."""
+        if os.environ.get("M5_TTS_CODEC_GRAPH", "1") == "0":
+            return None
         try:
             from vllm_omni.model_executor.models.qwen3_tts.cuda_graph_decoder_wrapper import (
                 CUDAGraphDecoderWrapper,
