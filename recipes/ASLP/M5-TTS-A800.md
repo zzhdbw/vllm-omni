@@ -374,9 +374,9 @@ replay:
 
 The end-to-end gain is smaller than the kernel-count gain because the codec
 decode, the scheduler and the HTTP path do not shrink with it. A Triton
-batch-1 matvec for the four projections was implemented and measured faster in
-isolation (1.36 -> 1.04 ms per frame of projections) but slower end to end
-(+0.17 ms/frame, from per-call allocation), so it was dropped.
+batch-1 matvec for the four projections was tried twice -- once with a fresh
+output per call and once with a per-module preallocated buffer -- and lost both
+times (3.68 -> 3.88 ms/frame on an idle A800), so cuBLAS GEMV stays.
 
 The kernels accumulate in float32 where the torch path evaluates in bf16, so
 they agree to within one bf16 ulp rather than bit for bit. The CPU parity suite
