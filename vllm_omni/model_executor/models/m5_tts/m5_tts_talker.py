@@ -102,11 +102,22 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
         frames: list[torch.Tensor | None] = []
         pending: list[tuple[int, _TalkerState, int, dict]] = []
 
+        # The runner hands us one flattened token block for the whole step plus a
+        # per-request count, not a rectangular [rows, tokens] tensor.
+        flat = input_ids.reshape(-1).to(device)
+        counts = kwargs.get("seq_token_counts")
+        if counts is None:
+            counts = [int(flat.numel()) // max(len(infos), 1)] * len(infos)
+        offset = 0
         for index, info in enumerate(infos):
             req_id = str(info.get("req_id") or info.get("_omni_req_id") or index)
             state = self._state_for(req_id)
-            tokens = input_ids[index].reshape(-1).to(device)
-            if state.hidden is None:
+            count = int(counts[index]) if index < len(counts) else 1
+            tokens = flat[offset : offset + count]
+            offset += count
+            if count != 1 or state.hidden is None:
+                # A prefill block (or a chunk of one): extend the backbone and keep
+                # the last hidden state as the frame's conditioning.
                 hidden_rows.append(self._prefill(state, tokens))
                 frames.append(None)
                 continue
@@ -185,7 +196,9 @@ class M5TTSTalkerForConditionalGeneration(nn.Module):
         audio_mask = torch.zeros(n, n_cb, dtype=torch.bool, device=device)
         text_mask = torch.ones(n, dtype=torch.bool, device=device)
         embeds = self.network.embed_frames(audio_ids, audio_mask, tokens, text_mask)
-        hidden = self.network.backbone(embeds, state.cache, torch.arange(n, device=device))[-1]
+        start = state.cache.length
+        positions = torch.arange(start, start + n, device=device)
+        hidden = self.network.backbone(embeds, state.cache, positions)[-1]
         state.hidden = hidden
         return hidden
 
