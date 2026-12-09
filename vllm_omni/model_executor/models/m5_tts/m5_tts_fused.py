@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# ruff: noqa: E741, N803 - Triton kernel parameters use kernel-style capitals.
 """Fused kernels for the M5-TTS decode loop.
 
 At serving batch size the depth decoder issues ~3700 kernels per 80 ms frame, and
@@ -42,7 +43,9 @@ if _HAS_TRITON:
 
     @triton.jit
     def _rms_norm_kernel(
-        X, W, Y,
+        X,
+        W,
+        Y,
         stride: tl.constexpr,
         n_cols: tl.constexpr,
         eps: tl.constexpr,
@@ -59,7 +62,11 @@ if _HAS_TRITON:
 
     @triton.jit
     def _add_rms_norm_kernel(
-        X, R, W, Y, OUT,
+        X,
+        R,
+        W,
+        Y,
+        OUT,
         stride: tl.constexpr,
         n_cols: tl.constexpr,
         eps: tl.constexpr,
@@ -90,8 +97,12 @@ if _HAS_TRITON:
 
     @triton.jit
     def _rope_kernel(
-        X, COS, SIN, Y,
-        n_rows: tl.constexpr,
+        X,
+        COS,
+        SIN,
+        Y,
+        offset,
+        row_stride,
         n_heads: tl.constexpr,
         head_dim: tl.constexpr,
         BLOCK: tl.constexpr,
@@ -102,29 +113,108 @@ if _HAS_TRITON:
         half = head_dim // 2
         d = tl.arange(0, BLOCK)
         mask = d < head_dim
-        base = (t * n_heads + head) * head_dim
-        x = tl.load(X + base + d, mask=mask, other=0.0).to(tl.float32)
+        x_base = offset + t * row_stride + head * head_dim
+        y_base = (t * n_heads + head) * head_dim
+        x = tl.load(X + x_base + d, mask=mask, other=0.0).to(tl.float32)
         partner_index = tl.where(d < half, d + half, d - half)
-        partner = tl.load(X + base + partner_index, mask=mask, other=0.0).to(tl.float32)
+        partner = tl.load(X + x_base + partner_index, mask=mask, other=0.0).to(tl.float32)
         cos = tl.load(COS + t * head_dim + d, mask=mask, other=0.0).to(tl.float32)
         sin = tl.load(SIN + t * head_dim + d, mask=mask, other=0.0).to(tl.float32)
         sign = tl.where(d < half, -1.0, 1.0)
-        tl.store(Y + base + d, (x * cos + sign * partner * sin).to(Y.dtype.element_ty), mask=mask)
+        tl.store(Y + y_base + d, (x * cos + sign * partner * sin).to(Y.dtype.element_ty), mask=mask)
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _topk_gumbel_kernel(
+        LOGITS,
+        NOISE,
+        OUT,
+        n_elem,
+        k,
+        forbid_zero: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        offs = tl.arange(0, BLOCK)
+        mask = offs < n_elem
+        x = tl.load(LOGITS + offs, mask=mask, other=float("-inf")).to(tl.float32)
+        if forbid_zero:
+            x = tl.where(offs == 0, -1e5, x)
+
+        remaining = x
+        threshold = tl.min(x)
+        for _ in range(k):
+            current_max = tl.max(remaining)
+            first_index = tl.max(tl.where(remaining == current_max, offs, -1))
+            threshold = current_max
+            remaining = tl.where(offs == first_index, float("-inf"), remaining)
+
+        noise = tl.load(NOISE + offs, mask=mask, other=0.0).to(tl.float32)
+        score = tl.where(x >= threshold, x + noise, float("-inf"))
+        best = tl.max(score)
+        code = tl.max(tl.where(score == best, offs, -1))
+        tl.store(OUT, code.to(tl.int64))
+
+
+def sample_top_k_gumbel(
+    logits: torch.Tensor,
+    noise: torch.Tensor,
+    *,
+    top_k: int,
+    forbid_zero: bool = False,
+) -> torch.Tensor:
+    """Top-k threshold and Gumbel-max sampling for one codebook row.
+
+    Matches ``topk(logits, k).values[-1]`` followed by
+    ``argmax(where(logits < kth, -inf, logits + noise))`` exactly: the k-th
+    largest is found by removing the first index of the running maximum k times,
+    so duplicates behave like torch's topk. Falls back to torch when the kernel
+    cannot run.
+    """
+    n = logits.numel()
+    k = int(min(max(top_k, 1), n))
+    use_kernel = fused_kernels_available(logits.device) and k <= 64 and logits.dtype == torch.float32
+    if not use_kernel:
+        scores = logits.float()
+        if forbid_zero:
+            scores = scores.clone()
+            scores[0] = -1e5
+        if k < n:
+            kth = torch.topk(scores, k).values[-1]
+            scores = scores.masked_fill(scores < kth, float("-inf"))
+        return torch.argmax(scores + noise.to(torch.float32)).to(torch.int64)
+
+    out = torch.zeros((), device=logits.device, dtype=torch.int64)
+    _topk_gumbel_kernel[(1,)](
+        logits.contiguous(),
+        noise.contiguous(),
+        out,
+        n,
+        k,
+        forbid_zero=forbid_zero,
+        BLOCK=triton.next_power_of_2(n),
+    )
+    return out
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """RMSNorm over the last dim, computed in float32 like the reference."""
     if not fused_kernels_available(x.device) or x.shape[-1] > 8192:
         xf = x.float()
-        return ((weight * xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype))
+        return (weight * xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype)
 
     x = x.contiguous()
     out = torch.empty_like(x)
     n_cols = x.shape[-1]
     rows = x.numel() // n_cols
     _rms_norm_kernel[(rows,)](
-        x, weight, out,
-        stride=n_cols, n_cols=n_cols, eps=eps,
+        x,
+        weight,
+        out,
+        stride=n_cols,
+        n_cols=n_cols,
+        eps=eps,
         BLOCK=triton.next_power_of_2(n_cols),
     )
     return out
@@ -146,8 +236,14 @@ def add_rms_norm(
     n_cols = x.shape[-1]
     rows = x.numel() // n_cols
     _add_rms_norm_kernel[(rows,)](
-        x, residual, weight, normed, total,
-        stride=n_cols, n_cols=n_cols, eps=eps,
+        x,
+        residual,
+        weight,
+        normed,
+        total,
+        stride=n_cols,
+        n_cols=n_cols,
+        eps=eps,
         BLOCK=triton.next_power_of_2(n_cols),
     )
     return total, normed
@@ -176,9 +272,49 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     out = torch.empty_like(x)
     t, h, d = x.shape
     _rope_kernel[(t * h,)](
-        x, cos.contiguous(), sin.contiguous(), out,
-        n_rows=t, n_heads=h, head_dim=d,
+        x,
+        cos.contiguous(),
+        sin.contiguous(),
+        out,
+        0,
+        h * d,
+        n_heads=h,
+        head_dim=d,
         BLOCK=triton.next_power_of_2(d),
+    )
+    return out
+
+
+def apply_rope_slice(
+    fused_qkv: torch.Tensor,
+    offset: int,
+    n_heads: int,
+    head_dim: int,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """RoPE straight out of a column slice of a fused QKV projection.
+
+    Slicing ``[t, 3 * hidden]`` into q/k/v yields non-contiguous views, and the
+    generic kernel's ``contiguous()`` call copied them first -- two extra kernels
+    per layer per frame. Reading with an explicit row stride writes the result
+    contiguous in one launch instead.
+    """
+    t = fused_qkv.shape[0]
+    out = torch.empty(t, n_heads, head_dim, device=fused_qkv.device, dtype=fused_qkv.dtype)
+    if not fused_kernels_available(fused_qkv.device) or head_dim % 2:
+        view = fused_qkv[:, offset : offset + n_heads * head_dim].view(t, n_heads, head_dim)
+        return _apply_rope_torch(view, cos, sin)
+    _rope_kernel[(t * n_heads,)](
+        fused_qkv,
+        cos.contiguous(),
+        sin.contiguous(),
+        out,
+        int(offset),
+        int(fused_qkv.shape[1]),
+        n_heads=n_heads,
+        head_dim=head_dim,
+        BLOCK=triton.next_power_of_2(head_dim),
     )
     return out
 
@@ -192,7 +328,9 @@ def _apply_rope_torch(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> 
 __all__ = [
     "add_rms_norm",
     "apply_rope",
+    "apply_rope_slice",
     "fused_kernels_available",
     "rms_norm",
+    "sample_top_k_gumbel",
     "silu_mul",
 ]

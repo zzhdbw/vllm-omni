@@ -359,19 +359,23 @@ concatenated at load time:
 | RoPE (`rotate_half` cat, two muls, add) | ~5 launches | 1 (`_rope_kernel`) |
 | Q/K/V projections | 3 GEMVs | 1 (concatenated weight) |
 | Gate/up projections | 2 GEMVs | 1 (concatenated weight) |
+| Top-k threshold + Gumbel-max | `torch.topk` + `masked_fill` + `argmax` (3 kernels, ~32 us) | 1 (`_topk_gumbel_kernel`, ~10 us) |
 
 Measured on one A800-80GB, one 80 ms frame of the depth decoder, CUDA graph
 replay:
 
 | Metric | torch path | fused path | change |
 | --- | ---: | ---: | ---: |
-| kernel launches per frame | 3705 | **1580** | -57% |
-| GPU time per frame | 12.72 ms | **6.72 ms** | 1.89x |
-| graph replay per frame | 13.93 ms | **7.19 ms** | 1.94x |
-| end-to-end streaming RTF (seed 42, 3 runs) | 0.398 | **0.319** | 1.25x |
+| kernel launches per frame | 3705 | **1495** | -60% |
+| GPU time per frame | 12.72 ms | **4.46 ms** | 2.85x |
+| graph replay per frame | 13.93 ms | **4.35 ms** | 3.20x |
+| end-to-end streaming RTF (seed 42, 3 runs) | 0.316-0.398 | **0.239** | 1.3-1.7x |
 
 The end-to-end gain is smaller than the kernel-count gain because the codec
-decode, the scheduler and the HTTP path do not shrink with it.
+decode, the scheduler and the HTTP path do not shrink with it. A Triton
+batch-1 matvec for the four projections was implemented and measured faster in
+isolation (1.36 -> 1.04 ms per frame of projections) but slower end to end
+(+0.17 ms/frame, from per-call allocation), so it was dropped.
 
 The kernels accumulate in float32 where the torch path evaluates in bf16, so
 they agree to within one bf16 ulp rather than bit for bit. The CPU parity suite

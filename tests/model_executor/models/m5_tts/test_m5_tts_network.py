@@ -607,6 +607,37 @@ def test_released_parameter_count():
     assert total == _RELEASED_TOTAL, f"total drifted: {total:,}"
 
 
+def test_fused_top_k_sampler_matches_torch():
+    """The fused threshold + Gumbel argmax must pick the same code as torch.
+
+    The kernel removes the first index of the running maximum k times, so
+    duplicates behave like ``torch.topk`` and the candidate set is identical.
+    """
+    import torch as _torch
+
+    from vllm_omni.model_executor.models.m5_tts import m5_tts_fused as fused
+
+    if not fused.fused_kernels_available("cuda") or not _torch.cuda.is_available():
+        pytest.skip("Triton/CUDA unavailable")
+
+    generator = _torch.Generator(device="cuda").manual_seed(0)
+    n = 2051
+    for _ in range(20):
+        logits = _torch.randn(n, device="cuda", dtype=_torch.float32) * 3
+        noise = _torch.randn(n, device="cuda", dtype=_torch.float32, generator=generator)
+        for k in (1, 2, 10, 50, 64):
+            got = fused.sample_top_k_gumbel(logits, noise, top_k=k)
+            kth = _torch.topk(logits, k).values[-1]
+            masked = _torch.where(logits < kth, _torch.full_like(logits, float("-inf")), logits + noise)
+            assert int(got) == int(_torch.argmax(masked)), (k, int(got), int(_torch.argmax(masked)))
+
+    ties = _torch.zeros(n, device="cuda")
+    noise = _torch.randn(n, device="cuda", generator=generator)
+    kth = _torch.topk(ties, 10).values[-1]
+    masked = _torch.where(ties < kth, _torch.full_like(ties, float("-inf")), ties + noise)
+    assert int(fused.sample_top_k_gumbel(ties, noise, top_k=10)) == int(_torch.argmax(masked))
+
+
 def test_fused_kernels_match_the_torch_path():
     """The Triton kernels must reproduce the reference expressions on GPU.
 

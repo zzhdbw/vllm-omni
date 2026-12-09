@@ -213,15 +213,13 @@ class M5Attention(nn.Module):
             qkv = self._fused_qkv(x)
             q_end = self.num_heads * self.head_dim
             k_end = q_end + self.num_kv_heads * self.head_dim
-            q = qkv[:, :q_end].view(t, self.num_heads, self.head_dim)
-            k = qkv[:, q_end:k_end].view(t, self.num_kv_heads, self.head_dim)
             v = qkv[:, k_end:].view(t, self.num_kv_heads, self.head_dim)
+            q = fused.apply_rope_slice(qkv, 0, self.num_heads, self.head_dim, cos, sin)
+            k = fused.apply_rope_slice(qkv, q_end, self.num_kv_heads, self.head_dim, cos, sin)
         else:
-            q = self.q_proj(x).view(t, self.num_heads, self.head_dim)
-            k = self.k_proj(x).view(t, self.num_kv_heads, self.head_dim)
+            q = apply_rope(self.q_proj(x).view(t, self.num_heads, self.head_dim), cos, sin)
+            k = apply_rope(self.k_proj(x).view(t, self.num_kv_heads, self.head_dim), cos, sin)
             v = self.v_proj(x).view(t, self.num_kv_heads, self.head_dim)
-        q = apply_rope(q, cos, sin)
-        k = apply_rope(k, cos, sin)
         k_all, v_all = cache.append(k, v)
         length = k_all.shape[0]
 

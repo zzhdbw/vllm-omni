@@ -37,6 +37,8 @@ from __future__ import annotations
 
 import torch
 
+from . import m5_tts_fused as fused
+
 _TEMPERATURE_FLOOR = 1e-5
 _WARMUP_ITERATIONS = 3
 
@@ -106,11 +108,7 @@ class M5DepthGraphRunner:
 
         logits = (hidden[-1] @ net.audio_head[code_index - 1]).float()
         logits = logits / self.inv_temp.clamp_min(_TEMPERATURE_FLOOR)
-        k = min(int(top_k), logits.numel())
-        if k < logits.numel():
-            kth = torch.topk(logits, k).values[-1]
-            logits = logits.masked_fill(logits < kth, float("-inf"))
-        code = torch.argmax(logits + self.noise[code_index])
+        code = fused.sample_top_k_gumbel(logits, self.noise[code_index], top_k=top_k)
         self.codes[code_index] = code
         self.x.copy_(net.audio_embeddings(code + code_index * net.config.audio_vocab_size))
 
