@@ -363,6 +363,27 @@ Two caveats worth knowing before quoting these:
   streaming; the two are not comparable and this integration does not target the
   CPU path.
 
+### Batching A/B
+
+Four identical requests (same text, **no** `seed`, so the engine is free to coalesce
+them) against `m5_tts_batch`, one warm-up request first so the depth graphs and the
+codec graph are already captured:
+
+| Arm | Audio generated | Wall clock | Throughput |
+| --- | ---: | ---: | ---: |
+| serial, one request at a time | 9.84 s | 1.32 s | 7.45x realtime |
+| four in flight | 12.86 s | 1.37 s | **9.41x realtime** |
+
+The two arms produced different amounts of audio because sampling without a seed
+gives each request its own length, so the comparable number is audio-seconds per
+wall-second: 26% more with four requests in flight for the same wall time. The
+first batch of a run pays the depth-graph capture (about one second per batch size);
+the warm-up above keeps that out of both arms.
+
+A request that carries `seed` is isolated by the scheduler to keep its RNG
+reproducible and is scheduled alone, so it never batches -- budget the serial rate
+for seeded traffic.
+
 ## Topology choice
 
 M5 ships two pipelines over the same checkpoint. Both are single stage; pick by
