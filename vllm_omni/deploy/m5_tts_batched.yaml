@@ -12,11 +12,14 @@ stages:
     max_num_batched_tokens: 2048
     devices: "0"
     skip_mm_profiling: true
-    # Coalesce AR steps so several requests share one talker step: that is what
-    # puts the batched depth decode on the hot path.
-    additional_config:
-      generation_min_batch_size: 4
-      generation_max_wait_ms: 6
+    # Intent: coalesce AR steps so several requests share one talker step, which is
+    # what puts the batched depth decode on the hot path. Measured 2025-12: this
+    # path does not reach the scheduler yet (every step still carries one request),
+    # so the block is inert until the additional_config plumbing is fixed.
+    engine_extras:
+      additional_config:
+        generation_min_batch_size: 4
+        generation_max_wait_ms: 6
     default_sampling_params:
       temperature: 0.9
       top_k: 10
