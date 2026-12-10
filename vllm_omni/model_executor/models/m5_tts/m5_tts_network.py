@@ -127,6 +127,49 @@ class M5TTSNetwork(nn.Module):
             positions = torch.tensor([cache.length], device=curr_h.device)
         return torch.stack(codes)
 
+    def decode_frame_depth_batched(
+        self,
+        last_h: torch.Tensor,
+        c0: torch.Tensor,
+        *,
+        top_k: int,
+        temperature: float,
+        noise: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Batched ``decode_frame_depth``: ``[B, hidden]`` and ``[B]`` -> ``[B, C]``.
+
+        Every row runs the same 15 dependent steps, so they share one kernel per
+        step instead of B launches. ``noise`` (``[B, C, vocab]``) makes the sampling
+        deterministic; without it each row samples through ``sample_top_k`` the way
+        the single-request path does.
+        """
+        from . import m5_tts_fused as fused
+
+        num_cb = int(self.config.audio_num_codebooks)
+        vocab = int(self.config.audio_vocab_size)
+        batch = int(last_h.shape[0])
+        cache = self.decoder.new_cache(num_cb + 2, batch_size=batch)
+        curr_h = torch.stack([last_h, self.audio_embeddings(c0)], dim=1)
+        positions = torch.arange(2, device=last_h.device)
+        codes = [c0]
+        for step in range(1, num_cb):
+            hidden = self.decoder(self.projection(curr_h), cache, positions)
+            logits = hidden[:, -1, :] @ self.audio_head[step - 1]
+            if noise is not None:
+                sampled = fused.sample_top_k_gumbel_batched(logits.float() / temperature, noise[:, step], top_k=top_k)
+            else:
+                sampled = torch.stack(
+                    [
+                        sample_top_k(logits[row], top_k=top_k, temperature=temperature, generator=generator)
+                        for row in range(batch)
+                    ]
+                )
+            codes.append(sampled)
+            curr_h = self.audio_embeddings(sampled + step * vocab).unsqueeze(1)
+            positions = torch.tensor([cache.length], device=last_h.device)
+        return torch.stack(codes, dim=1)
+
     def predict_frame(
         self,
         last_h: torch.Tensor,

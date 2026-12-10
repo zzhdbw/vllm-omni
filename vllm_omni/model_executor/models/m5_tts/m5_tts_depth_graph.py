@@ -71,9 +71,10 @@ class M5DepthGraphRunner:
     prefix and the rest consume one position each.
     """
 
-    def __init__(self, network, *, num_steps: int) -> None:
+    def __init__(self, network, *, num_steps: int, batch_size: int = 1) -> None:
         self.network = network
         self.num_steps = int(num_steps)
+        self.batch_size = int(batch_size)
         self.num_graphs = max(0, self.num_steps - 1)
         self._graphs: dict[int, list[torch.cuda.CUDAGraph]] = {}
         self._graph_order: list[int] = []
@@ -83,14 +84,15 @@ class M5DepthGraphRunner:
         self.dtype = weight.dtype
         spec = network.decoder.spec
 
-        self.prefix = torch.zeros(2, spec.hidden_size, device=self.device, dtype=self.dtype)
-        self.x = torch.zeros(1, spec.hidden_size, device=self.device, dtype=self.dtype)
-        self.codes = torch.zeros(self.num_steps, device=self.device, dtype=torch.long)
-        self.noise = torch.zeros(self.num_steps, network.config.audio_vocab_size, device=self.device)
-        self.inv_temp = torch.ones(1, device=self.device)
+        b = self.batch_size
+        self.prefix = torch.zeros(b, 2, spec.hidden_size, device=self.device, dtype=self.dtype)
+        self.x = torch.zeros(b, 1, spec.hidden_size, device=self.device, dtype=self.dtype)
+        self.codes = torch.zeros(b, self.num_steps, device=self.device, dtype=torch.long)
+        self.noise = torch.zeros(b, self.num_steps, network.config.audio_vocab_size, device=self.device)
+        self.inv_temp = torch.ones(b, device=self.device)
         self._prefix_positions = torch.tensor([0, 1], device=self.device)
         self._positions = [torch.tensor([i], device=self.device) for i in range(2, self.num_steps + 1)]
-        self.cache = network.decoder.new_cache(self.num_steps + 1)
+        self.cache = network.decoder.new_cache(self.num_steps + 1, batch_size=b if b > 1 else 0)
 
     def _step(self, graph_index: int, top_k: int) -> None:
         """Body of one captured graph: decode, sample, re-embed.
@@ -99,18 +101,27 @@ class M5DepthGraphRunner:
         predicts codebook 1; every later graph consumes one position.
         """
         net = self.network
+        prefix = self.prefix if self.batch_size > 1 else self.prefix[0]
+        step_in = self.x if self.batch_size > 1 else self.x[0]
         if graph_index == 0:
-            hidden = net.decoder(net.projection(self.prefix), self.cache, self._prefix_positions)
+            hidden = net.decoder(net.projection(prefix), self.cache, self._prefix_positions)
             code_index = 1
         else:
-            hidden = net.decoder(net.projection(self.x), self.cache, self._positions[graph_index - 1])
+            hidden = net.decoder(net.projection(step_in), self.cache, self._positions[graph_index - 1])
             code_index = graph_index + 1
 
-        logits = (hidden[-1] @ net.audio_head[code_index - 1]).float()
-        logits = logits / self.inv_temp.clamp_min(_TEMPERATURE_FLOOR)
-        code = fused.sample_top_k_gumbel(logits, self.noise[code_index], top_k=top_k)
-        self.codes[code_index] = code
-        self.x.copy_(net.audio_embeddings(code + code_index * net.config.audio_vocab_size))
+        row = hidden[-1] if self.batch_size == 1 else hidden[:, -1]
+        logits = (row @ net.audio_head[code_index - 1]).float()
+        if self.batch_size == 1:
+            logits = logits / self.inv_temp.clamp_min(_TEMPERATURE_FLOOR)
+            code = fused.sample_top_k_gumbel(logits, self.noise[0, code_index], top_k=top_k)
+            self.codes[0, code_index] = code
+            self.x[0].copy_(net.audio_embeddings(code + code_index * net.config.audio_vocab_size))
+        else:
+            logits = logits / self.inv_temp.unsqueeze(1).clamp_min(_TEMPERATURE_FLOOR)
+            code = fused.sample_top_k_gumbel_batched(logits, self.noise[:, code_index], top_k=top_k)
+            self.codes[:, code_index] = code
+            self.x.copy_(net.audio_embeddings(code + code_index * net.config.audio_vocab_size).unsqueeze(1))
 
     def _cache_cursor(self, graph_index: int) -> int:
         """Where this graph writes: 0 for the two-position prefix, else 1 per step."""
@@ -182,16 +193,23 @@ class M5DepthGraphRunner:
         handful of KiB, not an activation.
         """
         graphs = self.ensure_captured(top_k)
-        shot = _gumbel_noise((self.num_steps, self.noise.shape[1]), generator, self.device)
-        self.noise.copy_(shot)
-        self.inv_temp.copy_(torch.tensor([float(temperature)], device=self.device))
-
-        self.prefix[0].copy_(last_h.reshape(-1))
-        self.prefix[1].copy_(self.network.audio_embeddings(c0))
-        self.codes[0] = c0
+        if self.batch_size == 1:
+            shot = _gumbel_noise((self.num_steps, self.noise.shape[-1]), generator, self.device)
+            self.noise.copy_(shot)
+            self.inv_temp.copy_(torch.tensor([float(temperature)], device=self.device))
+            self.prefix[0, 0].copy_(last_h.reshape(-1))
+            self.prefix[0, 1].copy_(self.network.audio_embeddings(c0))
+            self.codes[0, 0] = c0
+        else:
+            shot = _gumbel_noise((self.batch_size, self.num_steps, self.noise.shape[-1]), generator, self.device)
+            self.noise.copy_(shot)
+            self.inv_temp.fill_(float(temperature))
+            self.prefix[:, 0].copy_(last_h)
+            self.prefix[:, 1].copy_(self.network.audio_embeddings(c0))
+            self.codes[:, 0] = c0
         for graph in graphs:
             graph.replay()
-        return self.codes.clone()
+        return self.codes[0].clone() if self.batch_size == 1 else self.codes.clone()
 
 
 __all__ = ["M5DepthGraphRunner"]

@@ -103,7 +103,7 @@ class M5LayerKVCache:
     audio and allocator noise shows up as latency jitter.
     """
 
-    __slots__ = ("k", "v", "length", "max_len", "num_kv_heads", "head_dim")
+    __slots__ = ("k", "v", "length", "max_len", "num_kv_heads", "head_dim", "batch_size")
 
     def __init__(
         self,
@@ -111,11 +111,20 @@ class M5LayerKVCache:
         max_len: int,
         device: torch.device,
         dtype: torch.dtype,
+        batch_size: int = 0,
     ) -> None:
         self.max_len = int(max_len)
         self.num_kv_heads = spec.num_kv_heads
         self.head_dim = spec.head_dim
-        self.k = torch.zeros(self.max_len, spec.num_kv_heads, spec.head_dim, device=device, dtype=dtype)
+        # The default layout is the unbatched one the graph runner bakes its
+        # offsets into; a batch dimension is only allocated when a caller asks
+        # for it, so the validated single-request path stays byte-identical.
+        self.batch_size = int(batch_size)
+        if self.batch_size > 0:
+            shape = (self.batch_size, self.max_len, spec.num_kv_heads, spec.head_dim)
+        else:
+            shape = (self.max_len, spec.num_kv_heads, spec.head_dim)
+        self.k = torch.zeros(shape, device=device, dtype=dtype)
         self.v = torch.zeros_like(self.k)
         self.length = 0
 
@@ -123,13 +132,23 @@ class M5LayerKVCache:
         self.length = 0
 
     def append(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        t = k.shape[0]
+        """Write rows at the cursor; a 4-D input is the batched case."""
+        batched = k.dim() == 4
+        if batched != (self.batch_size > 0):
+            raise RuntimeError(f"M5 KV cache layout mismatch: batch_size={self.batch_size}, input rank={k.dim()}")
+        t = k.shape[1] if batched else k.shape[0]
         end = self.length + t
         if end > self.max_len:
             raise RuntimeError(f"M5 KV cache overflow: {end} > {self.max_len}")
-        self.k[self.length : end].copy_(k)
-        self.v[self.length : end].copy_(v)
+        if batched:
+            self.k[:, self.length : end].copy_(k)
+            self.v[:, self.length : end].copy_(v)
+        else:
+            self.k[self.length : end].copy_(k)
+            self.v[self.length : end].copy_(v)
         self.length = end
+        if batched:
+            return self.k[:, :end], self.v[:, :end]
         return self.k[:end], self.v[:end]
 
 
@@ -181,6 +200,49 @@ class M5Attention(nn.Module):
         self.o_proj = nn.Linear(spec.num_heads * spec.head_dim, spec.hidden_size, bias=False)
         self._qkv_weight: torch.Tensor | None = None
 
+    def _forward_batched(self, x, cos, sin, cache):
+        """Attention for ``[B, T, hidden]``: one SDPA over the whole batch.
+
+        The single-row path keeps its fused kernels; batching here is about
+        amortising the decode loop across requests, so this path favours clarity
+        and lets each row use the same RoPE kernel in turn (B is at most
+        ``max_num_seqs``).
+        """
+        b, t, _ = x.shape
+        d = self.head_dim
+        use_fused = _fused_enabled(x.device)
+        if use_fused:
+            qkv = self._fused_qkv(x)
+            q_end = self.num_heads * d
+            k_end = q_end + self.num_kv_heads * d
+            v = qkv[..., k_end:].reshape(b, t, self.num_kv_heads, d)
+            q = torch.empty(b, t, self.num_heads, d, device=x.device, dtype=x.dtype)
+            k = torch.empty(b, t, self.num_kv_heads, d, device=x.device, dtype=x.dtype)
+            for row in range(b):
+                q[row] = fused.apply_rope_slice(qkv[row], 0, self.num_heads, d, cos, sin)
+                k[row] = fused.apply_rope_slice(qkv[row], q_end, self.num_kv_heads, d, cos, sin)
+        else:
+            q = apply_rope(self.q_proj(x).reshape(b, t, self.num_heads, d), cos, sin)
+            k = apply_rope(self.k_proj(x).reshape(b, t, self.num_kv_heads, d), cos, sin)
+            v = self.v_proj(x).reshape(b, t, self.num_kv_heads, d)
+
+        k_all, v_all = cache.append(k, v)
+        if self.num_groups > 1:
+            k_all = k_all.repeat_interleave(self.num_groups, dim=2)
+            v_all = v_all.repeat_interleave(self.num_groups, dim=2)
+
+        qh = q.transpose(1, 2)
+        kh = k_all.transpose(1, 2)
+        vh = v_all.transpose(1, 2)
+        mask = None
+        if t > 1:
+            length = k_all.shape[1]
+            query_pos = torch.arange(length - t, length, device=x.device)
+            key_pos = torch.arange(length, device=x.device)
+            mask = (key_pos[None, :] <= query_pos[:, None])[None, None]
+        out = F.scaled_dot_product_attention(qh, kh, vh, attn_mask=mask)
+        return self.o_proj(out.transpose(1, 2).reshape(b, t, -1))
+
     def _fused_qkv(self, x: torch.Tensor) -> torch.Tensor:
         """Q, K and V in one GEMV instead of three.
 
@@ -207,6 +269,9 @@ class M5Attention(nn.Module):
         keeps causal order across the cached prefix (K/V positions ``0..L-1``,
         this call's query rows at ``L-T..L-1``) and is only needed when ``T > 1``.
         """
+        if x.dim() == 3:
+            return self._forward_batched(x, cos, sin, cache)
+
         t = x.shape[0]
         use_fused = _fused_enabled(x.device)
         if use_fused:
@@ -327,10 +392,11 @@ class M5TransformerStack(nn.Module):
             x = layer(x, cos, sin, cache.layers[index])
         return self.norm(x)
 
-    def new_cache(self, max_len: int) -> M5KVCache:
+    def new_cache(self, max_len: int, batch_size: int = 0) -> M5KVCache:
         weight = self.norm.weight
         per_layer = [
-            M5LayerKVCache(self.spec, max_len, weight.device, weight.dtype) for _ in range(self.spec.num_layers)
+            M5LayerKVCache(self.spec, max_len, weight.device, weight.dtype, batch_size)
+            for _ in range(self.spec.num_layers)
         ]
         return M5KVCache(per_layer)
 
