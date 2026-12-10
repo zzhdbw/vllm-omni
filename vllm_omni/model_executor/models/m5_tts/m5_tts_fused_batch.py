@@ -25,8 +25,6 @@ from typing import Any
 import torch
 
 from vllm_omni.model_executor.models.m5_tts.m5_tts_network import sample_top_k
-
-logger = logging.getLogger(__name__)
 from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import (
     _DEFAULT_CODEC_CHUNK_FRAMES,
     _DEFAULT_CODEC_LEFT_CONTEXT_FRAMES,
@@ -41,6 +39,8 @@ from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import (
     _sampling_param,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
