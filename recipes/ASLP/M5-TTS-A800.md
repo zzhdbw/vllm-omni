@@ -227,9 +227,30 @@ claim. Every number in this table is in `canonical/comparison.json` and
   no test covers `accent=yue`, so treat them as unsupported over HTTP.
 - Real abort/cancel against a live engine: only generator cleanup is unit
   tested.
-- Multi-request crosstalk: three requests were exercised at
-  `max_concurrency: 4`, but no per-request trace was retained, so no
-  crosstalk-free claim is made.
+- Multi-request crosstalk under load: the batched path was checked with four
+  concurrent requests on a quiet GPU, but there is no soak test, no queue-depth
+  sweep past four, and no abort-during-generation run.
+- Streaming output from `m5_tts_batch`: only whole-response requests were
+  exercised. `m5_tts` carries streaming and underrun tests; the batched variant
+  has not been checked for chunk boundaries or underruns.
+- Bit-identical batches: `m5_tts_batch` uses one RNG stream per row but the
+  batched depth graph draws its Gumbel noise from the first row's generator, so
+  a seeded multi-row batch is not reproduced sample for sample.
+- Greedy decoding never emits EOS. With `temperature=0, top_k=1` the model runs
+  to `max_tokens` (observed: 2048 frames, 4217 engine steps). Any caller asking
+  for deterministic output needs an explicit `max_tokens`, or the request burns
+  its whole budget.
+
+### Before production
+
+The defects above are the gate: EOS on greedy decoding, a quality number, and the
+streaming/soak coverage. Then:
+
+1. run SIM on a few dozen reference/clone pairs and listen to a handful of clips;
+2. exercise streaming end to end and check `audio_truncated` / underrun stats;
+3. soak at 8-16 concurrent requests and abort some mid-generation;
+4. pre-capture the batched depth graphs at startup so the first multi-request
+   call does not pay the ~1 s capture.
 
 ## Supported features
 
@@ -334,14 +355,56 @@ backbone, so per-clip audio is not expected to match between the two paths.
 
 Two caveats worth knowing before quoting these:
 
-- Concurrency does **not** raise aggregate throughput here. A request's AR loop
-  runs serially in the stage worker against one shared depth-graph runner, and
-  the GPU is already far from saturated at batch 1. A `max_concurrency: 4` sweep
-  with 3 prompts completed all 3 requests, but no per-request trace was retained,
-  so this recipe makes no crosstalk or batching claim.
+- Concurrency does **not** raise aggregate throughput on the generator topology:
+  a request's AR loop runs serially in the stage worker against one shared
+  depth-graph runner. ``m5_tts_batch`` exists for that case; see
+  [Topology choice](#topology-choice).
 - These are GPU numbers. Upstream reports ~0.65 RTF for four-core **CPU**
   streaming; the two are not comparable and this integration does not target the
   CPU path.
+
+## Topology choice
+
+M5 ships two pipelines over the same checkpoint. Both are single stage; pick by
+what you are optimising.
+
+| `model_type` | Shape | Throughput | Use when |
+| --- | --- | ---: | --- |
+| `m5_tts` | per-request generator | 7.5x realtime | default; simplest, one user at a time |
+| `m5_tts_batch` | batchable frame loop | **9.4x** at c=4 | several concurrent requests, no `seed` |
+
+Numbers are aggregate audio-seconds per wall-second on one A800, same checkpoint,
+same prompts, warm graphs.
+
+### Why the single-stage shapes win here
+
+The LM is 50M parameters. One frame costs about 10 ms end to end (backbone, 15
+depth steps, codec slice) when the loop runs inside the model, but roughly 50 ms
+when the engine schedules one step per frame, because scheduler, runner, sampler
+and output handling dominate at this size. Batching has to be obtained inside the
+loop, not by adding a stage.
+
+`m5_tts` does the eight-frame chunk in one `forward`, keeps the depth decoder and
+codec in CUDA graphs, and therefore lands at 7.5x. `m5_tts_batch` keeps that shape
+and additionally runs one depth decode for every request that advances in the same
+call, which is where the extra 26% at four concurrent requests comes from. A lone
+request still delegates to the generator path, so it does not regress.
+
+### Why not a two-stage split
+
+A talker stage plus a codec stage, the way Qwen3-TTS is built, was measured and
+rejected for this model: one engine step per frame costs about 40 ms of scheduling
+per 80 ms of audio, the talker cannot use the depth CUDA graph, and the codec can
+only start after generation finishes, so a single request lands at 1.6x realtime
+against 7.5x here. The split pays off when the talker is large enough to need
+paged-KV batching; at 50M it is dominated by scheduling overhead.
+
+### Seeded requests do not batch
+
+The AR scheduler isolates a seeded request so its RNG stays reproducible, which
+means one request per step. Requests without `seed` are free to share a step.
+Measured on the same four prompts: 7.45x sequential versus 9.41x batched. If you
+need bit-reproducible output, budget for the sequential rate.
 
 ## Kernel fusion
 
