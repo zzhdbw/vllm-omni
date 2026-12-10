@@ -114,6 +114,7 @@ M5_TTS_BATCH_PIPELINE = PipelineConfig(
             final_output_type="audio",
             owns_tokenizer=True,
             engine_output_type="audio",
+            scheduler_cls="vllm_omni.model_executor.models.m5_tts.scheduler.M5ARCoalescingScheduler",
             sampling_constraints={
                 "detokenize": False,
                 "stop_token_ids": [2],
