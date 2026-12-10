@@ -44,7 +44,7 @@ def test_code2wav_chunked_matches_full_decode() -> None:
                 runtime_additional_information=[{"codes.audio": piece, "finished": start + 8 >= _FRAMES}],
                 request_ids=["req-1"],
             )
-            chunks.append(out["model_outputs"][0])
+            chunks.append(out.multimodal_outputs["model_outputs"][0])
         streamed = torch.cat([c for c in chunks if c.numel()])
 
     assert streamed.numel() == reference.numel(), (
@@ -75,6 +75,6 @@ def test_code2wav_reports_sample_rate_and_drops_finished_state() -> None:
             runtime_additional_information=[{"codes.audio": codes, "finished": True}],
             request_ids=["req-2"],
         )
-    assert int(out["sr"][0]) == 24000
-    assert out["model_outputs"][0].numel() == 8 * _SAMPLES_PER_FRAME
+    assert int(out.multimodal_outputs["sr"][0]) == 24000
+    assert out.multimodal_outputs["model_outputs"][0].numel() == 8 * _SAMPLES_PER_FRAME
     assert "req-2" not in stage._states, "finished requests must release their code buffer"

@@ -19,6 +19,8 @@ import os
 import torch
 import torch.nn as nn
 
+from vllm_omni.model_executor.models.output_templates import OmniOutput
+
 from .modeling_m5_tts import load_codec
 
 _DEFAULT_CHUNK_FRAMES = 8
@@ -197,7 +199,13 @@ class M5TTSCode2Wav(nn.Module):
             if finished:
                 self._states.pop(req_id, None)
 
-        return {
-            "model_outputs": outputs,
-            "sr": [sr_tensor] * len(outputs),
-        }
+        return OmniOutput(
+            text_hidden_states=None,
+            multimodal_outputs={"model_outputs": outputs, "sr": [sr_tensor] * len(outputs)},
+        )
+
+    def make_omni_output(self, model_outputs, **kwargs) -> OmniOutput:
+        """vLLM protocol hook; ``forward`` already returns an ``OmniOutput``."""
+        if isinstance(model_outputs, OmniOutput):
+            return model_outputs
+        return OmniOutput(text_hidden_states=None, multimodal_outputs={"model_outputs": [model_outputs]})

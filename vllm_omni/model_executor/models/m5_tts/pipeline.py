@@ -28,6 +28,8 @@ from vllm_omni.outputs.output_modality import (
 )
 
 register_key_accumulation_strategy("audio_truncated", TensorAccumulationStrategy.REPLACE)
+# The talker emits one [16] frame per step; the codec stage wants them stacked.
+register_key_accumulation_strategy("codes.audio", TensorAccumulationStrategy.CONCAT_DIM0)
 # The talker re-emits a finish flag every step; it is a snapshot, not content.
 register_key_accumulation_strategy("finished", TensorAccumulationStrategy.REPLACE)
 
@@ -69,6 +71,7 @@ M5_TTS_BATCHED_PIPELINE = PipelineConfig(
             input_sources=(),
             owns_tokenizer=True,
             engine_output_type="latent",
+            extras={"skip_tokenizer_init": True},
             custom_process_next_stage_input_func=f"{_PROC}.talker2code2wav_full_payload",
             sampling_constraints={
                 "detokenize": False,
@@ -88,6 +91,7 @@ M5_TTS_BATCHED_PIPELINE = PipelineConfig(
             final_output_type="audio",
             engine_output_type="audio",
             model_arch="M5TTSCode2Wav",
+            extras={"skip_tokenizer_init": True},
             sync_process_input_func=f"{_PROC}.talker2code2wav_token_only",
             sampling_constraints={"detokenize": True},
             requires_full_payload_input=True,

@@ -57,11 +57,29 @@ def talker2code2wav_full_payload(
 
 
 def talker2code2wav_token_only(
-    transfer_manager: Any,
-    pooling_output: Any = None,
-    request: Any = None,
-    **_: Any,
-) -> dict[str, Any]:
-    """Sync-mode placeholder: the payload itself ships through the connector."""
-    del transfer_manager, pooling_output, request
-    return {}
+    source_outputs: list[Any],
+    prompt: Any = None,
+    _requires_multimodal_data: bool = False,
+) -> list[Any]:
+    """Give stage 1 one placeholder token per finished stage-0 output.
+
+    The payload itself travels through the intermediate buffer; this only schedules
+    the decode request, so it must carry a token id and be emitted for finished
+    outputs exactly like the other two-stage models do.
+    """
+    from vllm_omni.inputs.data import OmniTokensPrompt
+
+    del prompt, _requires_multimodal_data
+    outputs: list[Any] = []
+    for source_output in source_outputs:
+        if not getattr(source_output, "finished", False):
+            continue
+        outputs.append(
+            OmniTokensPrompt(
+                prompt_token_ids=[0],
+                additional_information=None,
+                multi_modal_data=None,
+                mm_processor_kwargs=None,
+            )
+        )
+    return outputs

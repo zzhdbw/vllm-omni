@@ -69,8 +69,8 @@ def test_full_payload_carries_every_frame() -> None:
     payload = talker2code2wav_full_payload(None, {"codes.audio": codes}, _FinishedRequest("r", True))
 
     assert payload["finished"] is True
-    assert payload["codes"]["audio"].shape == (4, 16)
-    assert torch.equal(payload["codes"]["audio"], codes)
+    assert payload["codes_audio"].shape == (4, 16)
+    assert torch.equal(payload["codes_audio"], codes)
 
 
 def test_full_payload_rejects_wrong_codebook_count() -> None:
@@ -81,8 +81,15 @@ def test_full_payload_rejects_wrong_codebook_count() -> None:
 
 def test_full_payload_tolerates_an_empty_step() -> None:
     payload = talker2code2wav_full_payload(None, {}, _FinishedRequest("r", False))
-    assert payload["codes"]["audio"].shape == (0, 16)
+    assert payload["codes_audio"].shape == (0, 16)
 
 
-def test_token_only_placeholder_is_empty() -> None:
-    assert talker2code2wav_token_only(None, _FinishedRequest("r", False)) == {}
+def test_token_only_schedules_only_finished_outputs() -> None:
+    """The placeholder token is what makes the engine schedule stage 1 at all."""
+    finished = _FinishedRequest("r1", True)
+    running = _FinishedRequest("r2", False)
+
+    outputs = talker2code2wav_token_only([finished, running])
+
+    assert len(outputs) == 1, "only finished stage-0 outputs may spawn a decode request"
+    assert list(outputs[0]["prompt_token_ids"]) == [0]
