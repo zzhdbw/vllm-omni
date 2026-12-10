@@ -17,6 +17,7 @@ audio.
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,6 +25,8 @@ from typing import Any
 import torch
 
 from vllm_omni.model_executor.models.m5_tts.m5_tts_network import sample_top_k
+
+logger = logging.getLogger(__name__)
 from vllm_omni.model_executor.models.m5_tts.modeling_m5_tts import (
     _DEFAULT_CODEC_CHUNK_FRAMES,
     _DEFAULT_CODEC_LEFT_CONTEXT_FRAMES,
@@ -64,6 +67,8 @@ class M5TTSBatchedForGeneration(M5TTSForGeneration):
     def __init__(self, *, vllm_config: Any, prefix: str = "", **_kwargs: Any) -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._frame_states: dict[str, _FrameState] = {}
+        self._batch_runners: dict[int, Any] = {}
+        self._depth_graph_ok = self._depth_runner is not None
 
     # -- request lifecycle ---------------------------------------------
     def on_requests_finished(self, finished_req_ids: set[str] | list[str]) -> None:
@@ -126,6 +131,26 @@ class M5TTSBatchedForGeneration(M5TTSForGeneration):
             state.decoded_frames = state.n_context
         return state
 
+    def _batch_runner(self, batch_size: int):
+        """Depth graph captured for this batch size, or ``None`` to stay eager."""
+        if not self._depth_graph_ok:
+            return None
+        runner = self._batch_runners.get(batch_size)
+        if runner is None:
+            try:
+                from .m5_tts_depth_graph import M5DepthGraphRunner
+
+                runner = M5DepthGraphRunner(
+                    self.network, num_steps=self.config.audio_num_codebooks, batch_size=batch_size
+                )
+                runner.ensure_captured(_DEFAULT_TOP_K)
+            except Exception:
+                logger.warning("M5-TTS: batched depth graph capture failed for B=%d", batch_size, exc_info=True)
+                self._depth_graph_ok = False
+                return None
+            self._batch_runners[batch_size] = runner
+        return runner
+
     def _noise_for(self, states: list[_FrameState]) -> torch.Tensor:
         n_cb = int(self.config.audio_num_codebooks)
         vocab = int(self.config.audio_vocab_size)
@@ -170,10 +195,14 @@ class M5TTSBatchedForGeneration(M5TTSForGeneration):
                 for state in states
             ]
         )
-        noise = self._noise_for(states)
-        raw = self.network.decode_frame_depth_batched(
-            last_h, codebook0, top_k=top_k, temperature=temperature, noise=noise
-        )
+        runner = self._batch_runner(len(states))
+        if runner is not None:
+            raw = runner.run(last_h, codebook0, top_k=top_k, temperature=temperature, generator=states[0].rng)
+        else:
+            noise = self._noise_for(states)
+            raw = self.network.decode_frame_depth_batched(
+                last_h, codebook0, top_k=top_k, temperature=temperature, noise=noise
+            )
         stopped = (raw == 0).all(dim=1)
         shifted = (raw - 1).clamp_(min=0, max=2047)
         return [None if bool(stopped[row]) else shifted[row] for row in range(len(states))]
