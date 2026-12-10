@@ -41,8 +41,6 @@ class M5TTSCode2Wav(nn.Module):
 
     input_modalities = "audio"
     requires_request_ids = True
-    supports_native_payload_input = True
-    batched_gpu_staging_keys = {("codes", "audio")}
     have_multimodal_outputs = True
     has_preprocess = False
     has_postprocess = False
@@ -159,7 +157,11 @@ class M5TTSCode2Wav(nn.Module):
         **kwargs,
     ):
         """Consume the frames staged by stage 0 and emit waveform deltas."""
-        infos = runtime_additional_information or model_intermediate_buffer or [{}]
+        # The full-payload path delivers stage 0's output through the intermediate
+        # buffer, not the per-request runtime info.
+        infos = kwargs.get("model_intermediate_buffer") or model_intermediate_buffer
+        if not infos:
+            infos = runtime_additional_information or [{}]
         request_ids = kwargs.get("request_ids") or [str(i) for i in range(len(infos))]
         sr_tensor = torch.tensor(self._sample_rate, dtype=torch.int32)
         empty = torch.zeros((0,), dtype=torch.float32, device=self._device)
@@ -171,7 +173,9 @@ class M5TTSCode2Wav(nn.Module):
 
             staged = None
             if isinstance(info, dict):
-                staged = info.get("codes.audio")
+                staged = info.get("codes_audio")
+                if staged is None:
+                    staged = info.get("codes.audio")
                 if staged is None:
                     nested = info.get("codes")
                     if isinstance(nested, dict):

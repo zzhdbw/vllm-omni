@@ -46,14 +46,14 @@ def talker2code2wav_full_payload(
     )
     codes = _accumulated_codes(pooling_output)
     if codes is None:
-        return {"codes": {"audio": torch.zeros((0, _NUM_CODEBOOKS), dtype=torch.long)}}
+        return {"codes_audio": torch.zeros((0, _NUM_CODEBOOKS), dtype=torch.long)}
     if int(codes.shape[-1]) != _NUM_CODEBOOKS:
         raise ValueError(
             f"M5-TTS stage-0 payload for req={request_id} has {int(codes.shape[-1])} codebooks, "
             f"expected {_NUM_CODEBOOKS}"
         )
     finished = bool(getattr(request, "finished", False)) or bool(getattr(request, "is_finished", False))
-    return {"codes": {"audio": codes.to(torch.long).contiguous()}, "finished": finished}
+    return {"codes_audio": codes.to(torch.long).contiguous(), "finished": finished}
 
 
 def talker2code2wav_token_only(
