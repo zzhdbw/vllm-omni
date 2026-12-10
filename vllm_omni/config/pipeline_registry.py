@@ -100,6 +100,7 @@ from vllm_omni.model_executor.models.lfm3_audio.pipeline import LFM3_AUDIO_PIPEL
 from vllm_omni.model_executor.models.lfm3_omni.pipeline import LFM3_OMNI_PIPELINE, LFM3_OMNI_TEXT_PIPELINE
 from vllm_omni.model_executor.models.lingbot_world.pipeline import LINGBOT_WORLD_PIPELINE
 from vllm_omni.model_executor.models.m5_tts.pipeline import (
+    M5_TTS_BATCH_PIPELINE,
     M5_TTS_BATCHED_PIPELINE,
     M5_TTS_PIPELINE,
 )
@@ -255,6 +256,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "minimax_music3": MINIMAX_MUSIC3_PIPELINE,
     "m5_tts": M5_TTS_PIPELINE,
     "m5_tts_batched": M5_TTS_BATCHED_PIPELINE,
+    "m5_tts_batch": M5_TTS_BATCH_PIPELINE,
     "moss_image": MOSS_IMAGE_PIPELINE,
     "moss_tts_delay": MOSS_TTS_PIPELINE,
     "moss_tts_local": MOSS_TTS_LOCAL_PIPELINE,

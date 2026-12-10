@@ -452,6 +452,11 @@ _OMNI_MODELS = {
         "m5_tts_code2wav",
         "M5TTSCode2Wav",
     ),
+    "M5TTSBatchedForGeneration": (
+        "m5_tts",
+        "m5_tts_fused_batch",
+        "M5TTSBatchedForGeneration",
+    ),
     ## MOSS-TTS-Nano
     "MossTTSNanoForCausalLM": (
         "moss_tts_nano",

@@ -23,6 +23,16 @@ class M5TTSBatchedConfig(M5TTSConfig):
         self.vocab_size = int(getattr(self, "audio_vocab_size", 0) or 0)
 
 
-AutoConfig.register("m5_tts_batched", M5TTSBatchedConfig)
+class M5TTSBatchConfig(M5TTSBatchedConfig):
+    """Single-stage topology with a batchable frame loop."""
 
-__all__ = ["M5TTSConfig", "M5TTSBatchedConfig"]
+    model_type = "m5_tts_batch"
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+
+
+AutoConfig.register("m5_tts_batched", M5TTSBatchedConfig)
+AutoConfig.register("m5_tts_batch", M5TTSBatchConfig)
+
+__all__ = ["M5TTSConfig", "M5TTSBatchedConfig", "M5TTSBatchConfig"]

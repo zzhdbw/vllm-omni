@@ -99,4 +99,27 @@ M5_TTS_BATCHED_PIPELINE = PipelineConfig(
     ),
 )
 
-__all__ = ["M5_TTS_PIPELINE", "M5_TTS_BATCHED_PIPELINE"]
+M5_TTS_BATCH_PIPELINE = PipelineConfig(
+    model_type="m5_tts_batch",
+    default_deploy_config_name="m5_tts_batch.yaml",
+    model_arch="M5TTSBatchedForGeneration",
+    stages=(
+        StagePipelineConfig(
+            stage_id=0,
+            model_stage="m5_tts",
+            supports_native_mrv2_data_plane=True,
+            execution_type=StageExecutionType.LLM_AR,
+            input_sources=(),
+            final_output=True,
+            final_output_type="audio",
+            owns_tokenizer=True,
+            engine_output_type="audio",
+            sampling_constraints={
+                "detokenize": False,
+                "stop_token_ids": [2],
+            },
+        ),
+    ),
+)
+
+__all__ = ["M5_TTS_PIPELINE", "M5_TTS_BATCHED_PIPELINE", "M5_TTS_BATCH_PIPELINE"]
