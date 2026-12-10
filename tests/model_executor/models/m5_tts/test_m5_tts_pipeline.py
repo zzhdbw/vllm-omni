@@ -15,6 +15,8 @@ from vllm_omni.transformers_utils.configs.m5_tts import M5TTSBatchConfig
 
 _DEPLOY_DIR = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
 
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
 _CASES = (
     ("m5_tts", "M5TTSForGeneration", "m5_tts.yaml"),
     ("m5_tts_batch", "M5TTSBatchedForGeneration", "m5_tts_batch.yaml"),
